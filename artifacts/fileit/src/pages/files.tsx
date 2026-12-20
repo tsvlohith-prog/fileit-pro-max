@@ -20,14 +20,14 @@ import { FolderCard } from "@/components/folder-card";
 import { FolderShareDialog } from "@/components/folder-share-dialog";
 import { TextMessageCard } from "@/components/text-message-card";
 import { QuickComposer } from "@/components/quick-composer";
-import { useUpload } from "@/hooks/use-upload";
+import { useUploadQueue } from "@/components/upload-queue-context";
+import { UploadQueuePanel } from "@/components/upload-queue-panel";
 import { ChangeExpirationDialog } from "@/components/change-expiration-dialog";
-import { GoogleDriveModal } from "@/components/google-drive-modal";
 import { GlassmorphicUnlockModal } from "@/components/glassmorphic-unlock-modal";
 import { useDynamicBubble } from "@/components/dynamic-bubble-context";
 import { cn } from "@/lib/utils";
 import { motion, AnimatePresence } from "framer-motion";
-import { Files, Folder, ArrowLeft, Plus, Trash2, FileCode2, Share2, Lock, Clock, Search, LayoutGrid, List, X, Cloud, Sparkles, UploadCloud, Upload, Columns2, Code2 } from "lucide-react";
+import { Files, Folder, ArrowLeft, Plus, Trash2, FileCode2, Share2, Lock, Clock, Search, LayoutGrid, List, X, Sparkles, UploadCloud, Upload, Columns2, Code2 } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -61,7 +61,6 @@ export default function FilesPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState<"all" | "documents" | "images" | "media" | "archives" | "code">("all");
   const [viewMode, setViewMode] = useState<"list" | "grid">("list");
-  const [googleDriveOpen, setGoogleDriveOpen] = useState(false);
   const [unlockedFolders, setUnlockedFolders] = useState<Record<string, boolean>>({});
   const [folderToUnlock, setFolderToUnlock] = useState<any | null>(null);
 
@@ -156,7 +155,7 @@ export default function FilesPage() {
     return Array.from(set);
   }, [textMessages]);
 
-  const { uploadFile, isUploading, progress } = useUpload();
+  const { enqueueVaultFiles } = useUploadQueue();
   const moveFile = useMoveFile();
   const deleteFile = useDeleteFile();
   const createFolder = useCreateFolder();
@@ -196,32 +195,12 @@ export default function FilesPage() {
         folderName?: string;
       };
       if (detail?.files && detail?.folderId) {
-        toast({
-          title: "Uploading to folder...",
-          description: `Uploading ${detail.files.length} file(s) to "${detail.folderName || "folder"}".`,
-        });
-        try {
-          for (let i = 0; i < detail.files.length; i++) {
-            await uploadFile(detail.files[i], detail.folderId);
-          }
-          queryClient.invalidateQueries({ queryKey: ["/api/files"] });
-          queryClient.invalidateQueries({ queryKey: ["/api/folders"] });
-          toast({
-            title: "Upload Complete",
-            description: `Added ${detail.files.length} file(s) to "${detail.folderName || "folder"}".`,
-          });
-        } catch {
-          toast({
-            variant: "destructive",
-            title: "Upload Failed",
-            description: `Could not complete upload to "${detail.folderName || "folder"}".`,
-          });
-        }
+        enqueueVaultFiles(Array.from(detail.files), detail.folderId);
       }
     };
     window.addEventListener("os-files-drop-to-folder", handler);
     return () => window.removeEventListener("os-files-drop-to-folder", handler);
-  }, [uploadFile, queryClient, toast]);
+  }, [enqueueVaultFiles]);
 
   // Global window drag-and-drop listener to highlight drop areas
   useEffect(() => {
@@ -276,30 +255,13 @@ export default function FilesPage() {
 
   const processBatchUpload = async (filesList: File[], targetFolderId?: string) => {
     if (!filesList || filesList.length === 0) return;
-    toast({
-      title: targetFolderId ? "Uploading to Folder..." : "Uploading to Vault...",
-      description: `Uploading ${filesList.length} file(s)...`,
-    });
-    try {
-      let expiresAt: string | undefined = undefined;
-      if (selectedDuration === "folder-default") {
-        expiresAt = undefined;
-      } else if (selectedDuration !== "forever") {
-        expiresAt = new Date(Date.now() + parseInt(selectedDuration) * 1000).toISOString();
-      }
-
-      for (const file of filesList) {
-        await uploadFile(file, targetFolderId, expiresAt);
-      }
-      queryClient.invalidateQueries({ queryKey: ["/api/files"] });
-      queryClient.invalidateQueries({ queryKey: ["/api/folders"] });
-      toast({
-        title: "Upload Succeeded",
-        description: `Successfully stored ${filesList.length} file(s).`,
-      });
-    } catch {
-      toast({ variant: "destructive", title: "Upload Failed", description: "Could not upload files." });
+    let expiresAt: string | undefined = undefined;
+    if (selectedDuration === "folder-default") {
+      expiresAt = undefined;
+    } else if (selectedDuration !== "forever") {
+      expiresAt = new Date(Date.now() + parseInt(selectedDuration) * 1000).toISOString();
     }
+    await enqueueVaultFiles(filesList, targetFolderId, { expiresAt });
   };
 
   // Sync selectedDuration when entering or leaving a folder
@@ -332,8 +294,7 @@ export default function FilesPage() {
     } else if (selectedDuration !== "forever") {
       expiresAt = new Date(Date.now() + parseInt(selectedDuration) * 1000).toISOString();
     }
-    await uploadFile(file, currentFolderId || undefined, expiresAt);
-    queryClient.invalidateQueries({ queryKey: ["/api/files"] });
+    await enqueueVaultFiles([file], currentFolderId || undefined, { expiresAt });
   };
 
   const handleMove = async (targetFolderId: string) => {
@@ -737,16 +698,6 @@ export default function FilesPage() {
               <span>Upload Files</span>
             </Button>
 
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setGoogleDriveOpen(true)}
-              className="h-8 gap-1.5 text-xs border-border/80 hover:bg-secondary"
-            >
-              <Cloud className="w-3.5 h-3.5 text-primary" />
-              <span className="hidden sm:inline">Drive</span>
-            </Button>
-
             {currentFolder && (
               <Button
                 variant="outline"
@@ -848,6 +799,9 @@ export default function FilesPage() {
             ))}
           </div>
         </div>
+
+        {/* Shared Upload Queue with Per-File Progress & Manual Retry */}
+        <UploadQueuePanel scope="vault" />
 
         {/* Top Quick Composer for Code & Text with Syntax Auto-Detection */}
         <QuickComposer onSaveSnippet={handleQuickSaveSnippet} />
@@ -1438,11 +1392,6 @@ export default function FilesPage() {
       </Dialog>
       
       <ChangeExpirationDialog />
-      <GoogleDriveModal
-        open={googleDriveOpen}
-        onOpenChange={setGoogleDriveOpen}
-        onImportFile={(file) => handleFileSelect(file)}
-      />
 
       {folderToUnlock && (
         <GlassmorphicUnlockModal

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { uploadFileToStorage } from "@/lib/storage";
 import {
   Dialog,
   DialogContent,
@@ -578,12 +579,14 @@ export function FileInterchangeModal({
   // Download converted file directly
   const handleDownload = () => {
     if (!convertedBlob) return;
+    const blobUrl = URL.createObjectURL(convertedBlob.blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(convertedBlob.blob);
+    a.href = blobUrl;
     a.download = convertedBlob.newName;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
 
     toast({
       title: "File Downloaded",
@@ -597,12 +600,20 @@ export function FileInterchangeModal({
     setIsSavingToDb(true);
 
     try {
-      const formData = new FormData();
-      formData.append("file", convertedBlob.blob, convertedBlob.newName);
+      const mimeType = convertedBlob.mimeType || convertedBlob.blob.type || "application/octet-stream";
+      const fileObj = new File([convertedBlob.blob], convertedBlob.newName, { type: mimeType });
+      const { storagePath, shareToken } = await uploadFileToStorage(fileObj);
 
       const res = await fetch("/api/files", {
         method: "POST",
-        body: formData,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          originalName: convertedBlob.newName,
+          size: convertedBlob.blob.size,
+          mimeType,
+          storagePath,
+          shareToken,
+        }),
       });
 
       if (!res.ok) throw new Error("Failed to save converted file to server library");

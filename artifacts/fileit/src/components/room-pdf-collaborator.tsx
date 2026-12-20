@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import { uploadFileToStorage } from "@/lib/storage";
 import {
   FileText,
   Highlighter,
@@ -382,15 +383,22 @@ export function RoomPdfCollaborator({
       const baseName = activePdf.originalName.replace(/\.pdf$/i, "");
       const fileName = `${baseName}_reviewed.pdf`;
       const file = new File([pdfBlob], fileName, { type: "application/pdf" });
-
-      const formData = new FormData();
-      formData.append("file", file);
+      const { storagePath, shareToken } = await uploadFileToStorage(file);
 
       const token = getRoomToken(roomId);
       const res = await fetch(`/api/rooms/${roomId}/files`, {
         method: "POST",
-        headers: token ? { "x-room-token": token } : {},
-        body: formData,
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "x-room-token": token } : {}),
+        },
+        body: JSON.stringify({
+          originalName: fileName,
+          size: file.size,
+          mimeType: "application/pdf",
+          storagePath,
+          shareToken,
+        }),
       });
 
       if (res.ok) {

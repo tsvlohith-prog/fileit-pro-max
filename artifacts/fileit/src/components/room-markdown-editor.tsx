@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import { uploadFileToStorage } from "@/lib/storage";
 import {
   FileText,
   Eye,
@@ -143,15 +144,22 @@ export function RoomMarkdownEditor({ roomId, roomName, onFileSavedToVault }: Roo
       const fileName = `${title.replace(/[^a-zA-Z0-9_-]+/g, "_") || "doc"}.md`;
       const blob = new Blob([content], { type: "text/markdown" });
       const file = new File([blob], fileName, { type: "text/markdown" });
-
-      const formData = new FormData();
-      formData.append("file", file);
+      const { storagePath, shareToken } = await uploadFileToStorage(file);
 
       const token = getRoomToken(roomId);
       const res = await fetch(`/api/rooms/${roomId}/files`, {
         method: "POST",
-        headers: token ? { "x-room-token": token } : {},
-        body: formData,
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "x-room-token": token } : {}),
+        },
+        body: JSON.stringify({
+          originalName: fileName,
+          size: file.size,
+          mimeType: "text/markdown",
+          storagePath,
+          shareToken,
+        }),
       });
 
       if (res.ok) {

@@ -125,6 +125,7 @@
 │       └── vite.config.ts
 ├── dev.sh                       # Dual-process dev launcher (Express on 3001, Vite on 3000)
 ├── server.ts                    # Production entry point server
+├── metadata.json                # Project configuration & permissions
 ├── package.json                 # Monorepo workspaces manifest
 └── README.md                    # Project documentation
 ```

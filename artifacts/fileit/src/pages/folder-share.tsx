@@ -1,9 +1,9 @@
 import { useRoute } from "wouter";
 import { useGetFolderByShareToken, getGetFolderByShareTokenQueryKey } from "@workspace/api-client-react";
 import type { FileRecord, TextMessageRecord } from "@workspace/api-client-react";
-import { AlertCircle, Download, File as FileIcon, FileCode2, Folder, Lock } from "lucide-react";
+import { AlertCircle, Download, Eye, File as FileIcon, FileCode2, Folder, Lock } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
-import { getFileDownloadUrl } from "@/lib/storage";
+import { getFileDownloadUrl, getFileUrl } from "@/lib/storage";
 import { TextMessageCard } from "@/components/text-message-card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -12,10 +12,20 @@ import { useState } from "react";
 import { ApiError } from "@workspace/api-client-react/custom-fetch";
 import { FileitLogo } from "@/components/brand/FileitLogo";
 import { FileitLoader } from "@/components/brand/FileitLoader";
+import { FullscreenPreviewModal } from "@/components/fullscreen-preview-modal";
+import { UniversalFilePreview } from "@/components/universal-file-preview";
 
 import { GlassmorphicUnlockModal } from "@/components/glassmorphic-unlock-modal";
 
-function SharedFile({ file, folderPassword }: { file: FileRecord; folderPassword?: string }) {
+function SharedFile({
+  file,
+  folderPassword,
+  onPreview,
+}: {
+  file: FileRecord;
+  folderPassword?: string;
+  onPreview: (file: FileRecord) => void;
+}) {
   const isCustomProtected = Boolean((file as any).hasPassword);
   return (
     <div className="flex items-center gap-3 rounded-xl border border-border bg-card p-4 hover:border-primary/40 transition-all">
@@ -24,7 +34,13 @@ function SharedFile({ file, folderPassword }: { file: FileRecord; folderPassword
       </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
-          <p className="truncate text-sm font-semibold">{file.originalName}</p>
+          <button
+            type="button"
+            onClick={() => onPreview(file)}
+            className="truncate text-sm font-semibold text-left hover:text-primary transition-colors"
+          >
+            {file.originalName}
+          </button>
           {isCustomProtected && (
             <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-purple-500/10 text-purple-600 dark:text-purple-400">
               Custom Lock
@@ -33,12 +49,20 @@ function SharedFile({ file, folderPassword }: { file: FileRecord; folderPassword
         </div>
         <p className="text-xs text-muted-foreground">{file.mimeType}</p>
       </div>
-      <Button size="sm" variant="outline" asChild>
-        <a href={getFileDownloadUrl(file.storagePath, folderPassword || undefined)} download={file.originalName}>
-          <Download className="mr-2 h-4 w-4" />
-          Download
-        </a>
-      </Button>
+      <div className="flex items-center gap-1.5 shrink-0">
+        {file.storagePath && (
+          <Button size="sm" variant="ghost" onClick={() => onPreview(file)}>
+            <Eye className="mr-1.5 h-4 w-4" />
+            Preview
+          </Button>
+        )}
+        <Button size="sm" variant="outline" asChild>
+          <a href={getFileDownloadUrl(file.storagePath, folderPassword || undefined)} download={file.originalName}>
+            <Download className="mr-2 h-4 w-4" />
+            Download
+          </a>
+        </Button>
+      </div>
     </div>
   );
 }
@@ -52,6 +76,7 @@ export default function FolderSharePage() {
   const token = params?.token || "";
   const { toast } = useToast();
   const [password, setPassword] = useState("");
+  const [previewFile, setPreviewFile] = useState<FileRecord | null>(null);
   
   const { data, isLoading, isError, error } = useGetFolderByShareToken(token, {
     query: {
@@ -144,7 +169,16 @@ export default function FolderSharePage() {
             <h2 className="flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-muted-foreground">
               <FileIcon className="h-4 w-4" /> Files
             </h2>
-            <div className="space-y-2">{data.files.map((file) => <SharedFile key={file.id} file={file} folderPassword={password} />)}</div>
+            <div className="space-y-2">
+              {data.files.map((file) => (
+                <SharedFile
+                  key={file.id}
+                  file={file}
+                  folderPassword={password}
+                  onPreview={(f) => setPreviewFile(f)}
+                />
+              ))}
+            </div>
           </section>
         )}
 
@@ -165,6 +199,35 @@ export default function FolderSharePage() {
           </div>
         )}
       </main>
+
+      {previewFile && previewFile.storagePath && (
+        <FullscreenPreviewModal
+          isOpen={true}
+          onClose={() => setPreviewFile(null)}
+          fileName={previewFile.originalName}
+          mimeType={previewFile.mimeType}
+          size={previewFile.size}
+          url={getFileUrl(previewFile.storagePath, password || undefined)}
+          downloadUrl={getFileDownloadUrl(previewFile.storagePath, password || undefined)}
+        >
+          <div className="w-full h-full flex items-start justify-center p-2 overflow-auto">
+            <UniversalFilePreview
+              url={getFileUrl(previewFile.storagePath, password || undefined)}
+              fileName={previewFile.originalName}
+              mimeType={previewFile.mimeType}
+              size={previewFile.size}
+              onDownload={() => {
+                const a = document.createElement("a");
+                a.href = getFileDownloadUrl(previewFile.storagePath, password || undefined);
+                a.download = previewFile.originalName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+              }}
+            />
+          </div>
+        </FullscreenPreviewModal>
+      )}
     </div>
   );
 }

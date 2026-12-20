@@ -4,7 +4,8 @@ import { RecentFilesService } from "@/lib/recent-files-service";
 export interface MinimizedFile {
   id: string;
   name: string;
-  type: "pdf" | "docx" | "xlsx" | "image" | "text" | "archive" | "audio" | "video" | "other";
+  type: "pdf" | "docx" | "xlsx" | "pptx" | "image" | "text" | "archive" | "audio" | "video" | "font" | "other";
+  mimeType?: string;
   url?: string;
   size?: number;
 }

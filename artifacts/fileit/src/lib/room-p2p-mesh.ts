@@ -103,6 +103,7 @@ export class RoomP2PMeshManager {
 
   private isRunning = false;
   private heartbeatTimer: any = null;
+  private createdBlobUrls: string[] = [];
   private signalPollTimer: any = null;
 
   // Event Callbacks
@@ -172,6 +173,10 @@ export class RoomP2PMeshManager {
     });
     this.peerConnections.clear();
     this.activePeers.clear();
+    this.createdBlobUrls.forEach((blobUrl) => {
+      URL.revokeObjectURL(blobUrl);
+    });
+    this.createdBlobUrls = [];
 
     try {
       await fetch(`/api/webrtc/rooms/${this.roomId}/leave`, {
@@ -360,6 +365,7 @@ export class RoomP2PMeshManager {
       if (fileData) {
         const blob = new Blob(fileData.chunks, { type: fileData.meta.mimeType || "application/octet-stream" });
         const blobUrl = URL.createObjectURL(blob);
+        this.createdBlobUrls.push(blobUrl);
 
         if (this.onFileReceived) {
           this.onFileReceived({

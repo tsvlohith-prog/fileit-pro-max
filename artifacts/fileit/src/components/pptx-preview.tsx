@@ -399,12 +399,14 @@ export function PptxPreview({
       });
 
       const zipBlob = await zip.generateAsync({ type: "blob" });
+      const blobUrl = URL.createObjectURL(zipBlob);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(zipBlob);
+      a.href = blobUrl;
       a.download = `${fileName.replace(/\.[^/.]+$/, "")}_Slide_Gallery_PNG.zip`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
 
       toast({
         title: "Slide Gallery Downloaded",
@@ -485,12 +487,14 @@ export function PptxPreview({
     });
 
     const blob = new Blob([md], { type: "text/markdown" });
+    const blobUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = blobUrl;
     a.download = `${fileName.replace(/\.[^/.]+$/, "")}_Outline.md`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
 
     toast({
       title: "Markdown Outline Exported",

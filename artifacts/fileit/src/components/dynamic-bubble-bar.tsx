@@ -42,12 +42,16 @@ import {
   Wifi,
   ClipboardCheck,
   Clipboard,
+  CheckCircle2,
+  AlertCircle,
+  Info,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { useToast } from "@/hooks/use-toast";
+import { useToast, useIslandFeedback } from "@/hooks/use-toast";
 import { useLocation } from "wouter";
 import { QRCodeSVG } from "qrcode.react";
 import JSZip from "jszip";
+import { UniversalFilePreview } from "@/components/universal-file-preview";
 import {
   getActiveRoom,
   subscribeToActiveRoom,
@@ -162,6 +166,63 @@ export function DynamicBubbleBar() {
   const islandDragCounterRef = useRef(0);
   const hoverExpandTimerRef = useRef<NodeJS.Timeout | null>(null);
 
+  // Unified Island Feedback Pulse (Replaces floating in-website toast notifications)
+  const { activePulse, dismissPulse } = useIslandFeedback();
+  const isMinimizedRef = useRef<boolean>(isIslandMinimizedToLine);
+  const wokeByPulseRef = useRef<boolean>(false);
+  const lastPulseIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    isMinimizedRef.current = isIslandMinimizedToLine;
+    if (isIslandMinimizedToLine) {
+      wokeByPulseRef.current = false;
+    }
+  }, [isIslandMinimizedToLine]);
+
+  // Wake Island briefly from minimized line whenever any feedback pulse arrives
+  useEffect(() => {
+    if (!activePulse) return;
+    if (activePulse.id === lastPulseIdRef.current) return;
+    lastPulseIdRef.current = activePulse.id;
+
+    if (isMinimizedRef.current) {
+      wokeByPulseRef.current = true;
+      setIsIslandMinimizedToLine(false);
+    }
+  }, [activePulse, setIsIslandMinimizedToLine]);
+
+  // Auto-dismiss pulse after its duration (paused while hovered or expanded)
+  // and smoothly auto-return to minimized line if this pulse woke the Island
+  useEffect(() => {
+    if (!activePulse) return;
+    if (isHovered || isIslandExpanded) return;
+
+    const pulseId = activePulse.id;
+    const timer = window.setTimeout(() => {
+      dismissPulse(pulseId);
+      if (
+        wokeByPulseRef.current &&
+        !isDragOver &&
+        !isFileDraggingOnPage &&
+        !pendingOsClipboardItem
+      ) {
+        wokeByPulseRef.current = false;
+        setIsIslandMinimizedToLine(true);
+      }
+    }, activePulse.durationMs);
+
+    return () => clearTimeout(timer);
+  }, [
+    activePulse,
+    isHovered,
+    isIslandExpanded,
+    isDragOver,
+    isFileDraggingOnPage,
+    pendingOsClipboardItem,
+    dismissPulse,
+    setIsIslandMinimizedToLine,
+  ]);
+
   // Wake Island from minimized-line whenever a file is dragged anywhere into the window
   useEffect(() => {
     const isFileDrag = (e: DragEvent) => {
@@ -217,7 +278,7 @@ export function DynamicBubbleBar() {
 
   // Auto-minimize into line after 5 seconds of inactivity
   // Except when active (active room, media playing, active transfer, peer connected),
-  // or when expanded, hovered, or files are being dragged over.
+  // or when expanded, hovered, showing a feedback pulse, or files are being dragged over.
   useEffect(() => {
     if (
       isIslandMinimizedToLine ||
@@ -225,7 +286,8 @@ export function DynamicBubbleBar() {
       isIslandActive ||
       isHovered ||
       isDragOver ||
-      isFileDraggingOnPage
+      isFileDraggingOnPage ||
+      activePulse
     ) {
       return;
     }
@@ -242,6 +304,7 @@ export function DynamicBubbleBar() {
     isHovered,
     isDragOver,
     isFileDraggingOnPage,
+    activePulse,
     setIsIslandMinimizedToLine,
   ]);
 
@@ -256,6 +319,8 @@ export function DynamicBubbleBar() {
     longPressTimerRef.current = setTimeout(() => {
       didTriggerLongPressRef.current = true;
       setIsHoldingToMinimize(false);
+      wokeByPulseRef.current = false;
+      if (activePulse) dismissPulse(activePulse.id);
       setIsIslandExpanded(false);
       setIsIslandMinimizedToLine(true);
 
@@ -264,11 +329,6 @@ export function DynamicBubbleBar() {
           navigator.vibrate([40, 30, 40]);
         } catch {}
       }
-
-      toast({
-        title: "Island Minimized to Line",
-        description: "Minimized via long press. Click the line at top to restore.",
-      });
     }, 600);
   };
 
@@ -285,6 +345,7 @@ export function DynamicBubbleBar() {
       didTriggerLongPressRef.current = false;
       return;
     }
+    wokeByPulseRef.current = false;
     setIsIslandExpanded(true);
   };
 
@@ -499,11 +560,11 @@ export function DynamicBubbleBar() {
               key="minimized-line"
               initial={{ y: -10, opacity: 0, scaleX: 0.6 }}
               animate={{ y: 0, opacity: 1, scaleX: 1 }}
-              exit={{ y: -10, opacity: 0, scaleX: 0.6 }}
+              exit={{ y: -10, opacity: 0, scaleX: 0.6, transition: { duration: 0.12, ease: "easeOut" } }}
               transition={{ type: "spring", stiffness: 450, damping: 28 }}
               onClick={() => {
+                wokeByPulseRef.current = false;
                 setIsIslandMinimizedToLine(false);
-                toast({ title: "Island Restored", description: "Fileit Island is back." });
               }}
               className="pointer-events-auto cursor-pointer group flex flex-col items-center py-2 px-6 select-none"
               title="Click to restore Fileit Island"
@@ -536,7 +597,7 @@ export function DynamicBubbleBar() {
               layoutId="dynamic-island-shell"
               initial={{ y: -20, opacity: 0, scale: 0.9 }}
               animate={{ y: 0, opacity: 1, scale: isHoldingToMinimize ? 0.94 : 1 }}
-              exit={{ y: -20, opacity: 0, scale: 0.9 }}
+              exit={{ y: -16, opacity: 0, scale: 0.92, transition: { duration: 0.14, ease: "easeIn" } }}
               whileHover={{ scale: isHoldingToMinimize ? 0.94 : 1.02 }}
               whileTap={{ scale: 0.96 }}
               onPointerDown={startLongPress}
@@ -554,13 +615,19 @@ export function DynamicBubbleBar() {
                   ? "Fileit Island (Active) · Long-press to minimize to line · Click to expand"
                   : "Fileit Island · Auto-minimizes in 5s when idle · Long-press to minimize"
               }
-              className={`pointer-events-auto cursor-pointer flex items-center justify-between gap-3 px-3.5 py-1.5 sm:px-4 sm:py-2 rounded-full border transition-all duration-200 select-none ${
+              className={`relative overflow-hidden pointer-events-auto cursor-pointer flex items-center justify-between gap-3 px-3.5 py-1.5 sm:px-4 sm:py-2 rounded-full border transition-all duration-200 select-none ${
                 isHoldingToMinimize ? "ring-2 ring-primary border-primary scale-95" : ""
               } ${
                 isDragOver
                   ? "bg-primary text-primary-foreground border-white/70 scale-105 ring-4 ring-primary/40 shadow-[0_0_42px_hsl(var(--primary)/0.85)] backdrop-blur-2xl"
                   : isFileDraggingOnPage
                   ? "bg-black/95 dark:bg-zinc-950/98 text-white border-primary/80 ring-2 ring-primary/35 shadow-[0_0_28px_hsl(var(--primary)/0.45)] backdrop-blur-2xl"
+                  : activePulse && !pendingOsClipboardItem
+                  ? activePulse.tone === "error"
+                    ? "bg-black/95 dark:bg-zinc-950/98 text-white border-rose-500/70 ring-2 ring-rose-500/30 shadow-[0_12px_40px_rgba(225,29,72,0.35)] backdrop-blur-2xl"
+                    : activePulse.tone === "success"
+                    ? "bg-black/95 dark:bg-zinc-950/98 text-white border-emerald-500/60 ring-2 ring-emerald-500/25 shadow-[0_12px_40px_rgba(16,185,129,0.28)] backdrop-blur-2xl"
+                    : "bg-black/95 dark:bg-zinc-950/98 text-white border-primary/60 ring-2 ring-primary/25 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-2xl"
                   : activeTransfer
                   ? "bg-black/95 dark:bg-zinc-950/98 text-white border-primary/50 ring-2 ring-primary/30 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-2xl"
                   : activeMedia
@@ -572,12 +639,55 @@ export function DynamicBubbleBar() {
                   : "bg-black/90 dark:bg-zinc-950/95 text-zinc-100 border-white/15 hover:border-white/30 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-2xl"
               }`}
             >
+              {/* Subtle Bottom Pulse Countdown Hairline */}
+              {activePulse && !isDragOver && !isFileDraggingOnPage && !pendingOsClipboardItem && !isHovered && (
+                <motion.span
+                  key={activePulse.id}
+                  initial={{ scaleX: 1 }}
+                  animate={{ scaleX: 0 }}
+                  transition={{ duration: activePulse.durationMs / 1000, ease: "linear" }}
+                  style={{ transformOrigin: "left center" }}
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-x-4 bottom-0 h-[2px] rounded-full ${
+                    activePulse.tone === "error"
+                      ? "bg-rose-400"
+                      : activePulse.tone === "success"
+                      ? "bg-emerald-400"
+                      : "bg-primary"
+                  }`}
+                />
+              )}
+
               {/* Contextual Left Glyph */}
               <div className="flex items-center gap-2 min-w-0">
                 {isDragOver ? (
                   /* Active Drop Activation Glyph */
                   <div className="flex items-center justify-center w-6 h-6 rounded-full bg-white/20 text-white shrink-0">
                     <Upload className="w-3.5 h-3.5 animate-bounce" />
+                  </div>
+                ) : pendingOsClipboardItem ? (
+                  /* Pending OS Clipboard Write Indicator */
+                  <div className="flex items-center justify-center w-6 h-6 rounded-full bg-primary/20 text-primary shrink-0">
+                    <ClipboardCheck className="w-3.5 h-3.5" />
+                  </div>
+                ) : activePulse && !isFileDraggingOnPage ? (
+                  /* Ephemeral Island Feedback Pulse Glyph */
+                  <div
+                    className={`flex items-center justify-center w-6 h-6 rounded-full shrink-0 ${
+                      activePulse.tone === "error"
+                        ? "bg-rose-500/20 text-rose-400"
+                        : activePulse.tone === "success"
+                        ? "bg-emerald-500/20 text-emerald-400"
+                        : "bg-primary/20 text-primary"
+                    }`}
+                  >
+                    {activePulse.tone === "error" ? (
+                      <AlertCircle className="w-3.5 h-3.5" />
+                    ) : activePulse.tone === "success" ? (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <Info className="w-3.5 h-3.5" />
+                    )}
                   </div>
                 ) : activeTransfer ? (
                   /* Transfer Circular Gauge */
@@ -623,11 +733,6 @@ export function DynamicBubbleBar() {
                       }`}
                     />
                   </div>
-                ) : pendingOsClipboardItem ? (
-                  /* Pending OS Clipboard Write Indicator */
-                  <div className="flex items-center justify-center w-6 h-6 rounded-full bg-primary/20 text-primary shrink-0">
-                    <ClipboardCheck className="w-3.5 h-3.5" />
-                  </div>
                 ) : (connectedPeer || p2pState === "connected") ? (
                   /* P2P Live indicator */
                   <div className="relative flex items-center justify-center w-6 h-6 rounded-full bg-emerald-500/20 text-emerald-400 shrink-0">
@@ -651,7 +756,7 @@ export function DynamicBubbleBar() {
                 )}
 
                 {/* Center Informational Text */}
-                <div className="flex flex-col text-left max-w-[165px] sm:max-w-[235px]">
+                <div className="flex flex-col text-left max-w-[185px] sm:max-w-[270px]">
                   {isDragOver ? (
                     <>
                       <span className="text-[11px] font-bold text-white truncate leading-tight">
@@ -678,6 +783,25 @@ export function DynamicBubbleBar() {
                       <span className="text-[9px] font-mono text-zinc-300 truncate">
                         {pendingOsClipboardItem.content.slice(0, 28)}
                       </span>
+                    </>
+                  ) : activePulse ? (
+                    <>
+                      <span
+                        className={`text-[11px] font-bold truncate leading-tight ${
+                          activePulse.tone === "error"
+                            ? "text-rose-200"
+                            : activePulse.tone === "success"
+                            ? "text-emerald-100"
+                            : "text-white"
+                        }`}
+                      >
+                        {activePulse.title}
+                      </span>
+                      {activePulse.description && (
+                        <span className="text-[10px] text-zinc-300 truncate">
+                          {activePulse.description}
+                        </span>
+                      )}
                     </>
                   ) : activeTransfer ? (
                     <>
@@ -768,6 +892,23 @@ export function DynamicBubbleBar() {
                       <X className="w-3 h-3" />
                     </button>
                   </>
+                ) : activePulse && !isDragOver && !isFileDraggingOnPage ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      dismissPulse(activePulse.id);
+                      if (wokeByPulseRef.current) {
+                        wokeByPulseRef.current = false;
+                        setIsIslandMinimizedToLine(true);
+                      }
+                    }}
+                    className="w-5 h-5 rounded-full text-zinc-400 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors"
+                    title="Dismiss status"
+                    aria-label="Dismiss status"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
                 ) : activeMedia ? (
                   <button
                     type="button"
@@ -800,27 +941,26 @@ export function DynamicBubbleBar() {
                 )}
 
                 {/* Minimize Island to Line on Pill */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setIsIslandMinimizedToLine(true);
-                    toast({
-                      title: "Island Minimized to Line",
-                      description: "Click the line at top of screen to restore Fileit Island.",
-                    });
-                  }}
-                  className="w-6 h-6 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 flex items-center justify-center transition-colors"
-                  title={
-                    isIslandActive
-                      ? "Minimize Island to Line (or long-press anywhere)"
-                      : "Minimize Island to Line (auto-minimizes in 5s when idle)"
-                  }
-                >
-                  <Minus className="w-3.5 h-3.5" />
-                </button>
+                {!(activePulse && !isDragOver && !isFileDraggingOnPage && !pendingOsClipboardItem) && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      wokeByPulseRef.current = false;
+                      setIsIslandMinimizedToLine(true);
+                    }}
+                    className="w-6 h-6 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 flex items-center justify-center transition-colors"
+                    title={
+                      isIslandActive
+                        ? "Minimize Island to Line (or long-press anywhere)"
+                        : "Minimize Island to Line (auto-minimizes in 5s when idle)"
+                    }
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                )}
 
-                {totalBadgesCount > 0 && !activeMedia && !activeTransfer && (
+                {totalBadgesCount > 0 && !activeMedia && !activeTransfer && !activePulse && (
                   <span className="px-1.5 py-0.2 text-[9px] font-mono font-bold rounded-full bg-primary/20 text-primary border border-primary/30">
                     {totalBadgesCount}
                   </span>
@@ -939,12 +1079,9 @@ export function DynamicBubbleBar() {
                     size="icon"
                     variant="ghost"
                     onClick={() => {
+                      wokeByPulseRef.current = false;
                       setIsIslandExpanded(false);
                       setIsIslandMinimizedToLine(true);
-                      toast({
-                        title: "Island Minimized to Line",
-                        description: "Click the line at top of screen to restore Fileit Island.",
-                      });
                     }}
                     className="h-7 w-7 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 shrink-0"
                     title="Minimize Island to Line"
@@ -964,6 +1101,43 @@ export function DynamicBubbleBar() {
                   </Button>
                 </div>
               </div>
+
+              {/* Active Feedback Strip Inside Expanded HUD */}
+              {activePulse && (
+                <div
+                  className={`flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl border text-xs ${
+                    activePulse.tone === "error"
+                      ? "bg-rose-500/15 border-rose-500/35 text-rose-100"
+                      : activePulse.tone === "success"
+                      ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-100"
+                      : "bg-primary/15 border-primary/35 text-zinc-100"
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {activePulse.tone === "error" ? (
+                      <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                    ) : activePulse.tone === "success" ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    ) : (
+                      <Info className="w-3.5 h-3.5 text-primary shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <p className="font-semibold truncate leading-tight">{activePulse.title}</p>
+                      {activePulse.description && (
+                        <p className="text-[11px] text-zinc-300 truncate">{activePulse.description}</p>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => dismissPulse(activePulse.id)}
+                    className="p-1 rounded-md text-zinc-400 hover:text-white shrink-0"
+                    aria-label="Dismiss status"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               {/* ── TAB CONTENT ─────────────────────────────────────────── */}
 
@@ -1606,43 +1780,21 @@ export function DynamicBubbleBar() {
           isOpen={true}
           onClose={() => setActivePreviewFile(null)}
           fileName={activePreviewFile.name}
+          mimeType={activePreviewFile.mimeType}
           size={activePreviewFile.size}
           url={activePreviewFile.url || ""}
         >
           {activePreviewFile.url ? (
-            activePreviewFile.type === "pdf" ? (
-              <iframe
-                src={activePreviewFile.url}
-                className="w-full h-full min-h-[550px] rounded-2xl border-0 shadow-inner"
-                title={activePreviewFile.name}
+            <div className="w-full h-full flex items-start justify-center p-2 overflow-auto">
+              <UniversalFilePreview
+                url={activePreviewFile.url}
+                fileName={activePreviewFile.name}
+                mimeType={activePreviewFile.mimeType}
+                size={activePreviewFile.size}
               />
-            ) : activePreviewFile.type === "image" ? (
-              <img
-                src={activePreviewFile.url}
-                alt={activePreviewFile.name}
-                className="max-h-[80vh] max-w-full rounded-2xl object-contain shadow-md"
-              />
-            ) : (
-              <div className="text-center p-8 space-y-4">
-                <div className="w-16 h-16 rounded-3xl bg-primary/10 text-primary flex items-center justify-center mx-auto">
-                  {getFileCategoryIcon(activePreviewFile.type, activePreviewFile.name)}
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-foreground">{activePreviewFile.name}</h3>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {activePreviewFile.size ? formatBytes(activePreviewFile.size) : "Ready to view"}
-                  </p>
-                </div>
-                <Button asChild size="sm">
-                  <a href={activePreviewFile.url} download={activePreviewFile.name}>
-                    <Download className="w-4 h-4 mr-1.5" />
-                    Download File
-                  </a>
-                </Button>
-              </div>
-            )
+            </div>
           ) : (
-            <p className="text-sm text-muted-foreground">Document loaded</p>
+            <p className="text-sm text-muted-foreground self-center">Document loaded</p>
           )}
         </FullscreenPreviewModal>
       )}

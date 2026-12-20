@@ -58,6 +58,20 @@ export function ArchivePreview({
     imageUrl?: string;
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const previewImageUrlRef = React.useRef<string | null>(null);
+
+  const revokePreviewImageUrl = () => {
+    if (previewImageUrlRef.current) {
+      URL.revokeObjectURL(previewImageUrlRef.current);
+      previewImageUrlRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      revokePreviewImageUrl();
+    };
+  }, []);
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -116,6 +130,7 @@ export function ArchivePreview({
     if (entry.isDir) return;
     setSelectedEntry(entry);
     setPreviewLoading(true);
+    revokePreviewImageUrl();
     setPreviewContent(null);
 
     try {
@@ -123,6 +138,7 @@ export function ArchivePreview({
       if (["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"].includes(ext)) {
         const blob = await entry.zipObject.async("blob");
         const imageUrl = URL.createObjectURL(blob);
+        previewImageUrlRef.current = imageUrl;
         setPreviewContent({ type: "image", imageUrl });
       } else if (
         [
@@ -165,12 +181,14 @@ export function ArchivePreview({
   const handleExtractSingle = async (entry: ArchiveEntry) => {
     try {
       const blob = await entry.zipObject.async("blob");
+      const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
+      a.href = blobUrl;
       a.download = entry.name;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
 
       toast({
         title: "File Extracted",

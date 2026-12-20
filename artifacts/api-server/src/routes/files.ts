@@ -1,6 +1,12 @@
 import { Router } from "express";
-import { db, filesTable, foldersTable, textMessagesTable } from "@workspace/db";
+import { db, ensureSchema, filesTable, foldersTable, textMessagesTable } from "@workspace/db";
+import {
+  roomCollabStateTable,
+  webrtcRoomPeersTable,
+  webrtcSignalsTable,
+} from "@workspace/db/schema";
 import { eq, sql, isNull, and, inArray } from "drizzle-orm";
+import { cleanupExpiredFilesAndFolders } from "../cleanup";
 import {
   CreateFileBody,
   GetFileParams,
@@ -15,41 +21,179 @@ import {
 } from "@workspace/api-zod";
 import { randomUUID } from "crypto";
 import { ZipArchive } from "archiver";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import multer from "multer";
 import {
   generateStoragePath,
-  uploadFile,
+  uploadFileFromPath,
   serveFile,
   deleteFile,
   getStoredFileStream,
   createUploadUrl,
 } from "../lib/fileStorage";
+import { resolveMimeType } from "../lib/mime";
+import { isSupabaseStorageEnabled } from "../lib/supabaseStorage";
+import { hashPassword, verifyPassword, timingSafeEqualString } from "../lib/passwords";
+import { logger } from "../lib/logger";
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 500 * 1024 * 1024 } });
+const UPLOAD_TMP_DIR = path.join(os.tmpdir(), "fileit-uploads");
+try {
+  fs.mkdirSync(UPLOAD_TMP_DIR, { recursive: true });
+} catch (err) {
+  logger.warn({ err }, "Could not pre-create upload temp directory");
+}
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fs.mkdir(UPLOAD_TMP_DIR, { recursive: true }, (err) => cb(err, UPLOAD_TMP_DIR));
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || "").slice(0, 16);
+      cb(null, `${Date.now()}-${randomUUID()}${ext}`);
+    },
+  }),
+  limits: { fileSize: 500 * 1024 * 1024 },
+});
+
+function removeTempFile(filePath?: string) {
+  if (!filePath) return;
+  fs.promises.unlink(filePath).catch(() => {});
+}
+
 const router = Router();
 
 router.post("/upload-url", async (req, res) => {
   const originalName = typeof req.body?.originalName === "string" ? req.body.originalName : "";
+  const clientMime = typeof req.body?.contentType === "string" ? req.body.contentType : "";
   if (!originalName) {
     res.status(400).json({ error: "originalName is required" });
     return;
   }
+
+  const contentType = resolveMimeType(originalName, clientMime);
+
+  if (!isSupabaseStorageEnabled()) {
+    if (process.env.VERCEL) {
+      res.status(503).json({
+        error: "Supabase Storage is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Vercel.",
+      });
+      return;
+    }
+    res.json({ provider: "local", contentType });
+    return;
+  }
+
   try {
     const storagePath = generateStoragePath(originalName);
     const shareToken = `${Date.now()}${Math.random().toString(36).slice(2, 10)}`;
-    const { token } = await createUploadUrl(storagePath);
-    res.json({ storagePath, shareToken, token });
-  } catch (err) {
+    const { token, signedUrl } = await createUploadUrl(storagePath);
+    res.json({ provider: "supabase", storagePath, shareToken, token, signedUrl, contentType });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : "Unknown error";
     req.log.error({ err }, "Could not create signed upload URL");
-    res.status(500).json({ error: "Signed uploads are not available" });
+    res.status(500).json({ error: `Failed to prepare direct upload: ${message}` });
   }
 });
 
-function formatFile(f: typeof filesTable.$inferSelect, folderPassword?: unknown) {
+function extractPasswordInput(req: import("express").Request): string | undefined {
+  const fromHeader =
+    (req.headers["x-file-password"] as string | undefined) ||
+    (req.headers["x-folder-password"] as string | undefined) ||
+    (req.headers["x-room-password"] as string | undefined);
+  const fromQuery = typeof req.query.password === "string" ? req.query.password : undefined;
+  const fromBody =
+    req.body && typeof req.body === "object"
+      ? (typeof req.body.currentPassword === "string" ? req.body.currentPassword : undefined) ||
+        (typeof req.body.password === "string" ? req.body.password : undefined)
+      : undefined;
+  return fromHeader || fromQuery || fromBody;
+}
+
+function extractRoomToken(req: import("express").Request): string | undefined {
+  const fromHeader = req.headers["x-room-token"] as string | undefined;
+  const fromQuery = typeof req.query.token === "string" ? req.query.token : undefined;
+  return fromHeader || fromQuery;
+}
+
+async function verifyAndUpgradePassword(
+  provided: string | undefined,
+  stored: string | null | undefined,
+  target: { table: "file" | "folder"; id: string },
+): Promise<boolean> {
+  if (!stored || !stored.trim()) return true;
+  const result = verifyPassword(provided, stored);
+  if (result.valid && result.needsUpgrade && provided?.trim()) {
+    try {
+      const upgraded = hashPassword(provided.trim());
+      if (target.table === "file") {
+        await db.update(filesTable).set({ password: upgraded }).where(eq(filesTable.id, target.id));
+      } else {
+        await db.update(foldersTable).set({ password: upgraded }).where(eq(foldersTable.id, target.id));
+      }
+      logger.info({ table: target.table, id: target.id }, "Auto-upgraded legacy password hash to scrypt");
+    } catch (err) {
+      logger.warn({ err, table: target.table, id: target.id }, "Could not persist upgraded password hash");
+    }
+  }
+  return result.valid;
+}
+
+async function authorizeFileAccess(
+  req: import("express").Request,
+  file: typeof filesTable.$inferSelect,
+  parentFolder?: { id: string; password: string | null; shareToken?: string | null } | null,
+  options?: { allowFileShareToken?: boolean },
+): Promise<boolean> {
+  const ownPass = file.password?.trim() ? file.password : null;
+  const folderPass = parentFolder?.password?.trim() ? parentFolder.password : null;
+  if (!ownPass && !folderPass) return true;
+
+  const queryToken = typeof req.query.token === "string" ? req.query.token : undefined;
+  if (options?.allowFileShareToken && queryToken && timingSafeEqualString(queryToken, file.shareToken)) {
+    return true;
+  }
+
+  const roomToken = extractRoomToken(req);
+  if (!ownPass && folderPass && roomToken && parentFolder?.shareToken && timingSafeEqualString(roomToken, parentFolder.shareToken)) {
+    return true;
+  }
+
+  const providedPassword = extractPasswordInput(req);
+  if (ownPass) {
+    return verifyAndUpgradePassword(providedPassword, ownPass, { table: "file", id: file.id });
+  }
+  if (folderPass && parentFolder) {
+    return verifyAndUpgradePassword(providedPassword, folderPass, { table: "folder", id: parentFolder.id });
+  }
+  return false;
+}
+
+async function authorizeFolderAccess(
+  req: import("express").Request,
+  folder: typeof foldersTable.$inferSelect,
+): Promise<boolean> {
+  if (!folder.password?.trim()) return true;
+  const roomToken = extractRoomToken(req);
+  if (roomToken && folder.shareToken && timingSafeEqualString(roomToken, folder.shareToken)) {
+    return true;
+  }
+  const providedPassword = extractPasswordInput(req);
+  return verifyAndUpgradePassword(providedPassword, folder.password, { table: "folder", id: folder.id });
+}
+
+function formatFile(
+  f: typeof filesTable.$inferSelect,
+  folderPassword?: unknown,
+  isUnlocked = false,
+) {
   const hasOwnPassword = typeof f.password === "string" ? Boolean(f.password.trim()) : false;
   const hasFolderPassword = typeof folderPassword === "string" ? Boolean(folderPassword.trim()) : false;
   const isProtected = hasOwnPassword || hasFolderPassword;
   const isInherited = !hasOwnPassword && hasFolderPassword;
+  const isLocked = isProtected && !isUnlocked;
 
   return {
     id: f.id,
@@ -57,11 +201,12 @@ function formatFile(f: typeof filesTable.$inferSelect, folderPassword?: unknown)
     size: f.size,
     mimeType: f.mimeType,
     shareToken: f.shareToken,
-    storagePath: f.storagePath,
+    storagePath: isLocked ? "" : f.storagePath,
     folderId: f.folderId,
     downloadCount: f.downloadCount,
     isStarred: f.isStarred,
     isProtected,
+    isLocked,
     isInherited,
     hasPassword: hasOwnPassword,
     password: isProtected ? "protected" : undefined,
@@ -148,8 +293,17 @@ async function ensureFolderShareToken(
   return updated ?? folder;
 }
 
-// ── File upload (multipart) ────────────────────────────────────────────────
-router.post("/upload", upload.single("file"), async (req, res) => {
+// ── File upload (multipart, disk-buffered streaming) ─────────────────────────
+router.post("/upload", (req, res, next) => {
+  upload.single("file")(req, res, (err: any) => {
+    if (!err) return next();
+    if (err.code === "LIMIT_FILE_SIZE") {
+      res.status(413).json({ error: "File exceeds the 500 MB upload limit." });
+      return;
+    }
+    res.status(400).json({ error: err.message || "Invalid upload payload" });
+  });
+}, async (req, res) => {
   if (!req.file) {
     res.status(400).json({ error: "No file provided" });
     return;
@@ -160,13 +314,17 @@ router.post("/upload", upload.single("file"), async (req, res) => {
     const rand = Math.random().toString(36).substring(2, 8);
     const shareToken = `${timestamp}${rand}`;
     const storagePath = generateStoragePath(req.file.originalname);
+    const resolvedMime = resolveMimeType(req.file.originalname, req.file.mimetype);
 
-    await uploadFile(req.file.buffer, storagePath, req.file.mimetype || "application/octet-stream");
+    await uploadFileFromPath(req.file.path, storagePath, resolvedMime);
 
-    res.json({ storagePath, shareToken });
-  } catch (err) {
+    res.json({ storagePath, shareToken, mimeType: resolvedMime });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : "Storage write failed";
     req.log.error({ err }, "Upload to object storage failed");
-    res.status(500).json({ error: "Failed to upload file" });
+    res.status(500).json({ error: `Failed to upload file: ${message}` });
+  } finally {
+    removeTempFile(req.file.path);
   }
 });
 
@@ -186,30 +344,32 @@ router.get("/storage/*storagePath", async (req, res) => {
 
     // Verify password protection on file or parent folder
     if (file) {
-      let requiredPassword = file.password;
-      if (!requiredPassword && file.folderId) {
-        const [parentFolder] = await db
-          .select({ password: foldersTable.password })
+      let parentFolder: { id: string; password: string | null; shareToken: string | null } | null = null;
+      if (file.folderId) {
+        const [pf] = await db
+          .select({ id: foldersTable.id, password: foldersTable.password, shareToken: foldersTable.shareToken })
           .from(foldersTable)
           .where(eq(foldersTable.id, file.folderId));
-        if (parentFolder?.password) {
-          requiredPassword = parentFolder.password;
-        }
+        parentFolder = pf || null;
       }
 
-      if (requiredPassword) {
-        const providedPassword = (req.headers["x-file-password"] as string | undefined) || (req.query.password as string | undefined);
-        if (!providedPassword || providedPassword !== requiredPassword) {
-          res.status(401).json({ error: "Password required to access this file" });
-          return;
-        }
+      const authorized = await authorizeFileAccess(req, file, parentFolder, { allowFileShareToken: true });
+      if (!authorized) {
+        res.status(401).json({ error: "Password required to access this file" });
+        return;
       }
     }
 
-    if (req.query.download === "1") {
-      res.attachment(file?.originalName || filename.split("/").pop() || "download");
-    }
-    await serveFile(filename, res);
+    const isDownload = req.query.download === "1";
+    const filenameOnly = file?.originalName || filename.split("/").pop() || "download";
+    const resolvedContentType = resolveMimeType(filenameOnly, file?.mimeType);
+    await serveFile(
+      filename,
+      res,
+      isDownload
+        ? { downloadName: filenameOnly, contentType: resolvedContentType }
+        : { inlineName: filenameOnly, contentType: resolvedContentType },
+    );
 
     // Increment download count in background
     if (file) {
@@ -224,25 +384,52 @@ router.get("/storage/*storagePath", async (req, res) => {
   }
 });
 
+let lastOpportunisticCleanup = 0;
+function triggerOpportunisticCleanup() {
+  const now = Date.now();
+  if (now - lastOpportunisticCleanup > 15 * 60 * 1000) {
+    lastOpportunisticCleanup = now;
+    cleanupExpiredFilesAndFolders().catch(() => {});
+  }
+}
+
 // ── GET /api/files ─────────────────────────────────────────────────────────
 router.get("/files", async (req, res) => {
+  triggerOpportunisticCleanup();
   const folderId = req.query.folderId as string | undefined;
   const now = new Date();
   
-  let folderPassword: string | null = null;
+  let folderRecord: { id: string; password: string | null; shareToken: string | null } | null = null;
+  let folderUnlocked = false;
   if (folderId) {
     const [folder] = await db
-      .select({ password: foldersTable.password })
+      .select({ id: foldersTable.id, password: foldersTable.password, shareToken: foldersTable.shareToken })
       .from(foldersTable)
       .where(eq(foldersTable.id, folderId));
-    folderPassword = folder?.password || null;
+    folderRecord = folder || null;
+    if (folderRecord?.password) {
+      const roomToken = extractRoomToken(req);
+      const tokenOk = Boolean(roomToken && folderRecord.shareToken && timingSafeEqualString(roomToken, folderRecord.shareToken));
+      const pwdOk = await verifyAndUpgradePassword(extractPasswordInput(req), folderRecord.password, {
+        table: "folder",
+        id: folderRecord.id,
+      });
+      folderUnlocked = tokenOk || pwdOk;
+    } else {
+      folderUnlocked = true;
+    }
   }
 
   const query = db.select().from(filesTable);
   const result = folderId
     ? await query.where(and(eq(filesTable.folderId, folderId), sql`(${filesTable.expiresAt} IS NULL OR ${filesTable.expiresAt} > ${now})`)).orderBy(sql`${filesTable.createdAt} DESC`)
     : await query.where(and(isNull(filesTable.folderId), sql`(${filesTable.expiresAt} IS NULL OR ${filesTable.expiresAt} > ${now})`)).orderBy(sql`${filesTable.createdAt} DESC`);
-  res.json(result.map(f => formatFile(f, folderPassword)));
+  res.json(
+    result.map((f) => {
+      const unlocked = !f.password && (!folderRecord?.password || folderUnlocked);
+      return formatFile(f, folderRecord?.password, unlocked);
+    }),
+  );
 });
 
 // ── POST /api/files ────────────────────────────────────────────────────────
@@ -272,11 +459,13 @@ router.post("/files", async (req, res) => {
   }
   
   const id = randomUUID();
+  const resolvedMime = resolveMimeType(originalName, mimeType);
+  const hashedPassword = password && password.trim() ? hashPassword(password.trim()) : null;
   const [file] = await db
     .insert(filesTable)
-    .values({ id, originalName, size, mimeType, storagePath, shareToken, folderId: folderId || null, password: password || null, expiresAt: expiryDate })
+    .values({ id, originalName, size, mimeType: resolvedMime, storagePath, shareToken, folderId: folderId || null, password: hashedPassword, expiresAt: expiryDate })
     .returning();
-  res.status(201).json(formatFile(file));
+  res.status(201).json(formatFile(file, null, true));
 });
 
 // ── GET /api/files/stats ───────────────────────────────────────────────────
@@ -337,36 +526,20 @@ router.get("/files/share/:token", async (req, res) => {
     return;
   }
 
-  let folderPassword: string | null = null;
+  let parentFolder: { id: string; password: string | null; shareToken: string | null } | null = null;
   if (file.folderId) {
     const [folder] = await db
-      .select({ password: foldersTable.password })
+      .select({ id: foldersTable.id, password: foldersTable.password, shareToken: foldersTable.shareToken })
       .from(foldersTable)
       .where(eq(foldersTable.id, file.folderId));
-    folderPassword = folder?.password || null;
+    parentFolder = folder || null;
   }
 
-  const requiredPassword = file.password || folderPassword;
-  const providedPassword = (req.headers["x-file-password"] as string | undefined) || (req.query.password as string | undefined);
+  const folderPassword = parentFolder?.password || null;
+  const authorized = await authorizeFileAccess(req, file, parentFolder);
 
-  if (requiredPassword && (!providedPassword || providedPassword !== requiredPassword)) {
-    // Return sanitized metadata with locked status, withholding storagePath
-    res.json({
-      id: file.id,
-      originalName: file.originalName,
-      size: file.size,
-      mimeType: file.mimeType,
-      shareToken: file.shareToken,
-      storagePath: "", // Masked when locked
-      isProtected: true,
-      isLocked: true,
-      isInherited: !file.password && Boolean(folderPassword),
-      hasPassword: Boolean(file.password),
-      password: "protected",
-      downloadCount: file.downloadCount,
-      expiresAt: file.expiresAt?.toISOString(),
-      createdAt: file.createdAt.toISOString(),
-    });
+  if (!authorized) {
+    res.json(formatFile(file, folderPassword, false));
     return;
   }
 
@@ -374,13 +547,13 @@ router.get("/files/share/:token", async (req, res) => {
     .update(filesTable)
     .set({ downloadCount: sql`${filesTable.downloadCount} + 1` })
     .where(eq(filesTable.id, file.id));
-  res.json(formatFile({ ...file, downloadCount: file.downloadCount + 1 }, folderPassword));
+  res.json(formatFile({ ...file, downloadCount: file.downloadCount + 1 }, folderPassword, true));
 });
 
 // ── POST /api/files/share/:token/unlock ────────────────────────────────────
 router.post("/files/share/:token/unlock", async (req, res) => {
   const token = req.params.token;
-  const { password } = req.body || {};
+  const password = typeof req.body?.password === "string" ? req.body.password : undefined;
 
   const [file] = await db
     .select()
@@ -391,18 +564,24 @@ router.post("/files/share/:token/unlock", async (req, res) => {
     return;
   }
 
-  let folderPassword: string | null = null;
+  let parentFolder: { id: string; password: string | null } | null = null;
   if (file.folderId) {
     const [folder] = await db
-      .select({ password: foldersTable.password })
+      .select({ id: foldersTable.id, password: foldersTable.password })
       .from(foldersTable)
       .where(eq(foldersTable.id, file.folderId));
-    folderPassword = folder?.password || null;
+    parentFolder = folder || null;
   }
 
-  const requiredPassword = file.password || folderPassword;
-  if (!requiredPassword || requiredPassword === password) {
-    res.json({ success: true, file: formatFile(file, folderPassword) });
+  const folderPassword = parentFolder?.password || null;
+  const valid = file.password
+    ? await verifyAndUpgradePassword(password, file.password, { table: "file", id: file.id })
+    : parentFolder?.password
+      ? await verifyAndUpgradePassword(password, parentFolder.password, { table: "folder", id: parentFolder.id })
+      : true;
+
+  if (valid) {
+    res.json({ success: true, file: formatFile(file, folderPassword, true) });
   } else {
     res.status(401).json({ error: "Incorrect password" });
   }
@@ -424,45 +603,30 @@ router.get("/files/:id", async (req, res) => {
     return;
   }
 
-  let folderPassword: string | null = null;
+  let parentFolder: { id: string; password: string | null; shareToken: string | null } | null = null;
   if (file.folderId) {
     const [folder] = await db
-      .select({ password: foldersTable.password })
+      .select({ id: foldersTable.id, password: foldersTable.password, shareToken: foldersTable.shareToken })
       .from(foldersTable)
       .where(eq(foldersTable.id, file.folderId));
-    folderPassword = folder?.password || null;
+    parentFolder = folder || null;
   }
 
-  const requiredPassword = file.password || folderPassword;
-  const providedPassword = (req.headers["x-file-password"] as string | undefined) || (req.query.password as string | undefined);
+  const folderPassword = parentFolder?.password || null;
+  const authorized = await authorizeFileAccess(req, file, parentFolder, { allowFileShareToken: true });
 
-  if (requiredPassword && (!providedPassword || providedPassword !== requiredPassword)) {
-    res.json({
-      id: file.id,
-      originalName: file.originalName,
-      size: file.size,
-      mimeType: file.mimeType,
-      shareToken: file.shareToken,
-      storagePath: "", // Hidden when locked
-      isProtected: true,
-      isLocked: true,
-      isInherited: !file.password && Boolean(folderPassword),
-      hasPassword: Boolean(file.password),
-      password: "protected",
-      downloadCount: file.downloadCount,
-      expiresAt: file.expiresAt?.toISOString(),
-      createdAt: file.createdAt.toISOString(),
-    });
+  if (!authorized) {
+    res.json(formatFile(file, folderPassword, false));
     return;
   }
 
-  res.json(formatFile(file, folderPassword));
+  res.json(formatFile(file, folderPassword, true));
 });
 
 // ── POST /api/files/:id/unlock ─────────────────────────────────────────────
 router.post("/files/:id/unlock", async (req, res) => {
   const { id } = req.params;
-  const { password } = req.body || {};
+  const password = typeof req.body?.password === "string" ? req.body.password : undefined;
 
   const [file] = await db
     .select()
@@ -473,18 +637,24 @@ router.post("/files/:id/unlock", async (req, res) => {
     return;
   }
 
-  let folderPassword: string | null = null;
+  let parentFolder: { id: string; password: string | null } | null = null;
   if (file.folderId) {
     const [folder] = await db
-      .select({ password: foldersTable.password })
+      .select({ id: foldersTable.id, password: foldersTable.password })
       .from(foldersTable)
       .where(eq(foldersTable.id, file.folderId));
-    folderPassword = folder?.password || null;
+    parentFolder = folder || null;
   }
 
-  const requiredPassword = file.password || folderPassword;
-  if (!requiredPassword || requiredPassword === password) {
-    res.json({ success: true, file: formatFile(file, folderPassword) });
+  const folderPassword = parentFolder?.password || null;
+  const valid = file.password
+    ? await verifyAndUpgradePassword(password, file.password, { table: "file", id: file.id })
+    : parentFolder?.password
+      ? await verifyAndUpgradePassword(password, parentFolder.password, { table: "folder", id: parentFolder.id })
+      : true;
+
+  if (valid) {
+    res.json({ success: true, file: formatFile(file, folderPassword, true) });
   } else {
     res.status(401).json({ error: "Incorrect password" });
   }
@@ -494,29 +664,56 @@ router.post("/files/:id/unlock", async (req, res) => {
 router.put("/files/:id/password", async (req, res) => {
   const { id } = req.params;
   const { password } = req.body || {};
-  const cleanPass = typeof password === "string" && password.trim() ? password.trim() : null;
 
-  const [updated] = await db
-    .update(filesTable)
-    .set({ password: cleanPass })
-    .where(eq(filesTable.id, id))
-    .returning();
-
-  if (!updated) {
+  const [existing] = await db.select().from(filesTable).where(eq(filesTable.id, id));
+  if (!existing) {
     res.status(404).json({ error: "File not found" });
     return;
   }
 
-  let folderPassword: string | null = null;
-  if (updated.folderId) {
+  let parentFolder: { id: string; password: string | null; shareToken: string | null } | null = null;
+  if (existing.folderId) {
     const [folder] = await db
-      .select({ password: foldersTable.password })
+      .select({ id: foldersTable.id, password: foldersTable.password, shareToken: foldersTable.shareToken })
       .from(foldersTable)
-      .where(eq(foldersTable.id, updated.folderId));
-    folderPassword = folder?.password || null;
+      .where(eq(foldersTable.id, existing.folderId));
+    parentFolder = folder || null;
   }
 
-  res.json(formatFile(updated, folderPassword));
+  // Require current password or room token when modifying/removing an existing lock
+  if (existing.password?.trim() || parentFolder?.password?.trim()) {
+    const authProvided =
+      (req.headers["x-file-password"] as string | undefined) ||
+      (req.headers["x-folder-password"] as string | undefined) ||
+      (req.headers["x-room-password"] as string | undefined) ||
+      (typeof req.body?.currentPassword === "string" ? req.body.currentPassword : undefined);
+    const roomToken = extractRoomToken(req);
+    const tokenOk = Boolean(
+      !existing.password?.trim() &&
+        roomToken &&
+        parentFolder?.shareToken &&
+        timingSafeEqualString(roomToken, parentFolder.shareToken),
+    );
+    const pwdOk = existing.password?.trim()
+      ? await verifyAndUpgradePassword(authProvided, existing.password, { table: "file", id: existing.id })
+      : parentFolder?.password
+        ? await verifyAndUpgradePassword(authProvided, parentFolder.password, { table: "folder", id: parentFolder.id })
+        : false;
+    if (!tokenOk && !pwdOk) {
+      res.status(401).json({ error: "Current password required to update file lock" });
+      return;
+    }
+  }
+
+  const hashedPass = typeof password === "string" && password.trim() ? hashPassword(password.trim()) : null;
+
+  const [updated] = await db
+    .update(filesTable)
+    .set({ password: hashedPass })
+    .where(eq(filesTable.id, id))
+    .returning();
+
+  res.json(formatFile(updated, parentFolder?.password || null, true));
 });
 
 // ── GET /api/files/:id/download ───────────────────────────────────────────
@@ -532,45 +729,36 @@ router.get("/files/:id/download", async (req, res) => {
     return;
   }
 
-  let folderPassword: string | null = null;
+  let parentFolder: { id: string; password: string | null; shareToken: string | null } | null = null;
   if (file.folderId) {
     const [folder] = await db
-      .select({ password: foldersTable.password })
+      .select({ id: foldersTable.id, password: foldersTable.password, shareToken: foldersTable.shareToken })
       .from(foldersTable)
       .where(eq(foldersTable.id, file.folderId));
-    folderPassword = folder?.password || null;
+    parentFolder = folder || null;
   }
 
-  const requiredPassword = file.password || folderPassword;
-  if (requiredPassword) {
-    const token = req.query.token as string | undefined;
-    const providedPassword =
-      (req.headers["x-file-password"] as string | undefined) ||
-      (req.headers["x-folder-password"] as string | undefined) ||
-      (req.headers["x-room-token"] as string | undefined) ||
-      (req.query.password as string | undefined);
-
-    const isTokenMatch = Boolean(token && token === file.shareToken);
-    const isPasswordMatch = Boolean(providedPassword && providedPassword === requiredPassword);
-
-    if (!isTokenMatch && !isPasswordMatch) {
-      res.status(401).json({ error: "Password required to access this file" });
-      return;
-    }
+  // Strictly validate shareToken vs password (never treat x-room-token as a password)
+  const authorized = await authorizeFileAccess(req, file, parentFolder, { allowFileShareToken: true });
+  if (!authorized) {
+    res.status(401).json({ error: "Password required to access this file" });
+    return;
   }
 
-  if (req.query.download === "1") {
-    res.attachment(file.originalName);
-  } else {
-    res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(file.originalName)}"`);
-  }
+  const isDownload = req.query.download === "1";
 
   db.update(filesTable)
     .set({ downloadCount: sql`${filesTable.downloadCount} + 1` })
     .where(eq(filesTable.id, file.id))
     .catch(() => {});
 
-  await serveFile(file.storagePath, res);
+  await serveFile(
+    file.storagePath,
+    res,
+    isDownload
+      ? { downloadName: file.originalName, contentType: resolveMimeType(file.originalName, file.mimeType) }
+      : { inlineName: file.originalName, contentType: resolveMimeType(file.originalName, file.mimeType) },
+  );
 });
 
 // ── POST /api/files/:id/download (track download metrics) ─────────────────
@@ -591,6 +779,26 @@ router.delete("/files/:id", async (req, res) => {
     res.status(400).json({ error: "Invalid id" });
     return;
   }
+  const [existing] = await db.select().from(filesTable).where(eq(filesTable.id, parsed.data.id));
+  if (!existing) {
+    res.status(404).json({ error: "File not found" });
+    return;
+  }
+
+  let parentFolder: { id: string; password: string | null; shareToken: string | null } | null = null;
+  if (existing.folderId) {
+    const [folder] = await db
+      .select({ id: foldersTable.id, password: foldersTable.password, shareToken: foldersTable.shareToken })
+      .from(foldersTable)
+      .where(eq(foldersTable.id, existing.folderId));
+    parentFolder = folder || null;
+  }
+
+  if (!(await authorizeFileAccess(req, existing, parentFolder))) {
+    res.status(401).json({ error: "Password required to delete this file" });
+    return;
+  }
+
   const [deleted] = await db
     .delete(filesTable)
     .where(eq(filesTable.id, parsed.data.id))
@@ -599,7 +807,9 @@ router.delete("/files/:id", async (req, res) => {
     res.status(404).json({ error: "File not found" });
     return;
   }
-  deleteFile(deleted.storagePath).catch(() => {});
+  deleteFile(deleted.storagePath).catch((err) => {
+    logger.warn({ err, fileId: deleted.id }, "Failed to delete stored object after DB removal");
+  });
   res.status(204).send();
 });
 
@@ -616,12 +826,27 @@ router.put("/files/:id/star", async (req, res) => {
     res.status(404).json({ error: "File not found" });
     return;
   }
+
+  let parentFolder: { id: string; password: string | null; shareToken: string | null } | null = null;
+  if (file.folderId) {
+    const [folder] = await db
+      .select({ id: foldersTable.id, password: foldersTable.password, shareToken: foldersTable.shareToken })
+      .from(foldersTable)
+      .where(eq(foldersTable.id, file.folderId));
+    parentFolder = folder || null;
+  }
+
+  if (!(await authorizeFileAccess(req, file, parentFolder))) {
+    res.status(401).json({ error: "Password required to modify this file" });
+    return;
+  }
+
   const [updated] = await db
     .update(filesTable)
     .set({ isStarred: !file.isStarred })
     .where(eq(filesTable.id, idParsed.data.id))
     .returning();
-  res.json(formatFile(updated));
+  res.json(formatFile(updated, parentFolder?.password || null, true));
 });
 
 // ── PUT /api/files/:id/move ────────────────────────────────────────────────
@@ -637,15 +862,39 @@ router.put("/files/:id/move", async (req, res) => {
     return;
   }
 
+  const [existing] = await db.select().from(filesTable).where(eq(filesTable.id, idParsed.data.id));
+  if (!existing) {
+    res.status(404).json({ error: "File not found" });
+    return;
+  }
+
+  let parentFolder: { id: string; password: string | null; shareToken: string | null } | null = null;
+  if (existing.folderId) {
+    const [folder] = await db
+      .select({ id: foldersTable.id, password: foldersTable.password, shareToken: foldersTable.shareToken })
+      .from(foldersTable)
+      .where(eq(foldersTable.id, existing.folderId));
+    parentFolder = folder || null;
+  }
+
+  if (!(await authorizeFileAccess(req, existing, parentFolder))) {
+    res.status(401).json({ error: "Password required to move this file" });
+    return;
+  }
+
   const targetFolderId = bodyParsed.data.folderId;
   let targetExpiresAt: Date | null = null;
+  let targetFolderPassword: string | null = null;
   if (targetFolderId) {
     const [targetFolder] = await db
-      .select({ expiresAt: foldersTable.expiresAt })
+      .select()
       .from(foldersTable)
       .where(eq(foldersTable.id, targetFolderId));
-    if (targetFolder?.expiresAt) {
-      targetExpiresAt = new Date(targetFolder.expiresAt);
+    if (targetFolder) {
+      targetFolderPassword = targetFolder.password || null;
+      if (targetFolder.expiresAt) {
+        targetExpiresAt = new Date(targetFolder.expiresAt);
+      }
     }
   }
 
@@ -657,15 +906,12 @@ router.put("/files/:id/move", async (req, res) => {
     })
     .where(eq(filesTable.id, idParsed.data.id))
     .returning();
-  if (!updated) {
-    res.status(404).json({ error: "File not found" });
-    return;
-  }
-  res.json(formatFile(updated));
+  res.json(formatFile(updated, targetFolderPassword, true));
 });
 
 // ── GET /api/folders ────────────────────────────────────────────────────────
 router.get("/folders", async (req, res) => {
+  triggerOpportunisticCleanup();
   const idsParam = req.query.ids as string | undefined;
   const activeRoomId = (req.query.activeRoomId || req.headers["x-active-room-id"]) as string | undefined;
   const now = new Date();
@@ -735,9 +981,10 @@ router.post("/folders", async (req, res) => {
   // Default to 3 days (72 hours) if no expiry date given
   const expiryDate = expiresAt ? new Date(expiresAt) : new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
   
+  const hashedPassword = password && password.trim() ? hashPassword(password.trim()) : null;
   const [folder] = await db
     .insert(foldersTable)
-    .values({ id, name, shareToken: createShareToken(), password: password || null, expiresAt: expiryDate })
+    .values({ id, name, shareToken: createShareToken(), password: hashedPassword, expiresAt: expiryDate })
     .returning();
   res.status(201).json(formatFolder(folder));
 });
@@ -746,7 +993,28 @@ router.post("/folders", async (req, res) => {
 router.put("/folders/:id/password", async (req, res) => {
   const { id } = req.params;
   const { password } = req.body || {};
-  const cleanPass = typeof password === "string" && password.trim() ? password.trim() : null;
+
+  const [existing] = await db.select().from(foldersTable).where(eq(foldersTable.id, id));
+  if (!existing) {
+    res.status(404).json({ error: "Folder not found" });
+    return;
+  }
+
+  if (existing.password?.trim()) {
+    const authProvided =
+      (req.headers["x-folder-password"] as string | undefined) ||
+      (req.headers["x-room-password"] as string | undefined) ||
+      (typeof req.body?.currentPassword === "string" ? req.body.currentPassword : undefined);
+    const roomToken = extractRoomToken(req);
+    const tokenOk = Boolean(roomToken && existing.shareToken && timingSafeEqualString(roomToken, existing.shareToken));
+    const pwdOk = await verifyAndUpgradePassword(authProvided, existing.password, { table: "folder", id: existing.id });
+    if (!tokenOk && !pwdOk) {
+      res.status(401).json({ error: "Current password required to update folder lock" });
+      return;
+    }
+  }
+
+  const cleanPass = typeof password === "string" && password.trim() ? hashPassword(password.trim()) : null;
 
   const [updated] = await db
     .update(foldersTable)
@@ -754,18 +1022,13 @@ router.put("/folders/:id/password", async (req, res) => {
     .where(eq(foldersTable.id, id))
     .returning();
 
-  if (!updated) {
-    res.status(404).json({ error: "Folder not found" });
-    return;
-  }
-
   res.json(formatFolder(updated));
 });
 
 // ── POST /api/folders/:id/unlock ───────────────────────────────────────────
 router.post("/folders/:id/unlock", async (req, res) => {
   const { id } = req.params;
-  const { password } = req.body || {};
+  const password = typeof req.body?.password === "string" ? req.body.password : undefined;
 
   const [folder] = await db
     .select()
@@ -777,7 +1040,8 @@ router.post("/folders/:id/unlock", async (req, res) => {
     return;
   }
 
-  if (!folder.password || folder.password === password) {
+  const valid = await verifyAndUpgradePassword(password, folder.password, { table: "folder", id: folder.id });
+  if (valid) {
     res.json({ success: true, folder: formatFolder(folder) });
   } else {
     res.status(401).json({ error: "Incorrect password" });
@@ -791,6 +1055,16 @@ router.delete("/folders/:id", async (req, res) => {
     res.status(400).json({ error: "Invalid id" });
     return;
   }
+  const [existing] = await db.select().from(foldersTable).where(eq(foldersTable.id, parsed.data.id));
+  if (!existing) {
+    res.status(404).json({ error: "Folder not found" });
+    return;
+  }
+  if (!(await authorizeFolderAccess(req, existing))) {
+    res.status(401).json({ error: "Password required to delete this folder" });
+    return;
+  }
+
   await db
     .update(filesTable)
     .set({ folderId: null })
@@ -800,14 +1074,9 @@ router.delete("/folders/:id", async (req, res) => {
     .set({ folderId: null })
     .where(eq(textMessagesTable.folderId, parsed.data.id));
 
-  const [deleted] = await db
+  await db
     .delete(foldersTable)
-    .where(eq(foldersTable.id, parsed.data.id))
-    .returning();
-  if (!deleted) {
-    res.status(404).json({ error: "Folder not found" });
-    return;
-  }
+    .where(eq(foldersTable.id, parsed.data.id));
   res.status(204).send();
 });
 
@@ -819,16 +1088,20 @@ router.get("/folders/:id/files", async (req, res) => {
     return;
   }
   const [folder] = await db
-    .select({ password: foldersTable.password })
+    .select()
     .from(foldersTable)
     .where(eq(foldersTable.id, parsed.data.id));
+
+  const folderUnlocked = folder ? await authorizeFolderAccess(req, folder) : true;
 
   const files = await db
     .select()
     .from(filesTable)
     .where(eq(filesTable.folderId, parsed.data.id))
     .orderBy(sql`${filesTable.createdAt} DESC`);
-  res.json(files.map(f => formatFile(f, folder?.password)));
+  res.json(
+    files.map((f) => formatFile(f, folder?.password, !f.password && folderUnlocked)),
+  );
 });
 
 // ── Text/code messages ─────────────────────────────────────────────────────
@@ -926,7 +1199,10 @@ router.get("/folders/share/:token", async (req, res) => {
     return;
   }
   
-  if (shared.folder.password && shared.folder.password !== password) {
+  if (
+    shared.folder.password &&
+    !(await verifyAndUpgradePassword(password, shared.folder.password, { table: "folder", id: shared.folder.id }))
+  ) {
     res.status(401).json({
       error: "Password required",
       isProtected: true,
@@ -945,14 +1221,14 @@ router.get("/folders/share/:token", async (req, res) => {
       ...shared.folder,
       fileCount: shared.files.length,
     }),
-    files: shared.files.map((f) => formatFile(f, shared.folder.password)),
+    files: shared.files.map((f) => formatFile(f, shared.folder.password, !f.password)),
     textMessages: shared.textMessages.map(formatTextMessage),
   });
 });
 
 router.get("/folders/share/:token/download", async (req, res) => {
   const token = req.params.token;
-  const password = req.query.password as string | undefined;
+  const password = typeof req.query.password === "string" ? req.query.password : undefined;
   if (!token || token.includes("..")) {
     res.status(400).json({ error: "Invalid share token" });
     return;
@@ -963,7 +1239,10 @@ router.get("/folders/share/:token/download", async (req, res) => {
     return;
   }
 
-  if (shared.folder.password && shared.folder.password !== password) {
+  if (
+    shared.folder.password &&
+    !(await verifyAndUpgradePassword(password, shared.folder.password, { table: "folder", id: shared.folder.id }))
+  ) {
     res.status(401).json({ error: "Password required" });
     return;
   }
@@ -1013,7 +1292,8 @@ router.get("/folders/share/:token/download", async (req, res) => {
 
 // Roommate authentication helper (Zero information leak to strangers)
 async function getAuthenticatedRoom(req: import("express").Request) {
-  const roomId = req.params.id;
+  const rawId = req.params.id;
+  const roomId = Array.isArray(rawId) ? rawId[0] : rawId;
   if (!roomId || roomId.includes("..")) return null;
 
   const headerToken = req.headers["x-room-token"] as string | undefined;
@@ -1034,12 +1314,16 @@ async function getAuthenticatedRoom(req: import("express").Request) {
   }
 
   // Token match (via QR scan or session token)
-  if (token && room.shareToken && token === room.shareToken) {
+  if (token && room.shareToken && timingSafeEqualString(token, room.shareToken)) {
     return room;
   }
 
-  // Password match
-  if (headerPassword && room.password && headerPassword === room.password) {
+  // Password match (with automatic legacy hash upgrade)
+  if (
+    headerPassword &&
+    room.password &&
+    (await verifyAndUpgradePassword(headerPassword, room.password, { table: "folder", id: room.id }))
+  ) {
     return room;
   }
 
@@ -1059,7 +1343,7 @@ router.post("/rooms/create", async (req, res) => {
   }
 
   const cleanName = name.trim();
-  const cleanPass = password.trim();
+  const hashedPass = hashPassword(password.trim());
 
   // Enforce strict 3 days (72 hours) default dissolution lifecycle, or use customizable expiresAt
   const expiryDate = expiresAt ? new Date(expiresAt) : new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
@@ -1071,7 +1355,7 @@ router.post("/rooms/create", async (req, res) => {
     .values({
       id,
       name: cleanName,
-      password: cleanPass,
+      password: hashedPass,
       shareToken,
       expiresAt: expiryDate,
     })
@@ -1089,7 +1373,7 @@ router.post("/rooms/create", async (req, res) => {
 
 // ── POST /api/rooms/join (Zero-Knowledge Stealth Verification) ─────────────
 router.post("/rooms/join", async (req, res) => {
-  const { name, password, token } = req.body || {};
+  const { roomId, name, password, token } = req.body || {};
   let room: typeof foldersTable.$inferSelect | undefined;
 
   const now = Date.now();
@@ -1103,6 +1387,20 @@ router.post("/rooms/join", async (req, res) => {
     if (found && (!found.expiresAt || new Date(found.expiresAt).getTime() > now)) {
       room = found;
     }
+  } else if (roomId && password && typeof roomId === "string" && typeof password === "string") {
+    // Join directly from /rooms/:id using roomId + password
+    const [candidate] = await db
+      .select()
+      .from(foldersTable)
+      .where(eq(foldersTable.id, roomId.trim()));
+    if (
+      candidate &&
+      candidate.password &&
+      (!candidate.expiresAt || new Date(candidate.expiresAt).getTime() > now) &&
+      (await verifyAndUpgradePassword(password.trim(), candidate.password, { table: "folder", id: candidate.id }))
+    ) {
+      room = candidate;
+    }
   } else if (name && password && typeof name === "string" && typeof password === "string") {
     // Join via Room Name and Password
     const candidates = await db
@@ -1110,11 +1408,12 @@ router.post("/rooms/join", async (req, res) => {
       .from(foldersTable)
       .where(sql`LOWER(${foldersTable.name}) = LOWER(${name.trim()})`);
 
-    const matching = candidates.find(
-      (c) => c.password === password.trim() && (!c.expiresAt || new Date(c.expiresAt).getTime() > now)
-    );
-    if (matching) {
-      room = matching;
+    for (const c of candidates) {
+      if (c.expiresAt && new Date(c.expiresAt).getTime() <= now) continue;
+      if (c.password && (await verifyAndUpgradePassword(password.trim(), c.password, { table: "folder", id: c.id }))) {
+        room = c;
+        break;
+      }
     }
   }
 
@@ -1166,7 +1465,7 @@ router.get("/rooms/:id", async (req, res) => {
       expiresAt: room.expiresAt?.toISOString(),
       createdAt: room.createdAt.toISOString(),
     },
-    files: files.map((f) => formatFile(f, room.password)),
+    files: files.map((f) => formatFile(f, room.password, true)),
     textMessages: textMessages.map(formatTextMessage),
   });
 });
@@ -1186,8 +1485,9 @@ router.post("/rooms/:id/files", upload.single("file"), async (req, res) => {
       const rand = Math.random().toString(36).substring(2, 8);
       const shareToken = `${timestamp}${rand}`;
       const storagePath = generateStoragePath(req.file.originalname);
+      const resolvedMime = resolveMimeType(req.file.originalname, req.file.mimetype);
 
-      await uploadFile(req.file.buffer, storagePath, req.file.mimetype || "application/octet-stream");
+      await uploadFileFromPath(req.file.path, storagePath, resolvedMime);
 
       const id = randomUUID();
       const [file] = await db
@@ -1196,7 +1496,7 @@ router.post("/rooms/:id/files", upload.single("file"), async (req, res) => {
           id,
           originalName: req.file.originalname,
           size: req.file.size,
-          mimeType: req.file.mimetype || "application/octet-stream",
+          mimeType: resolvedMime,
           storagePath,
           shareToken,
           folderId: room.id,
@@ -1204,12 +1504,15 @@ router.post("/rooms/:id/files", upload.single("file"), async (req, res) => {
         })
         .returning();
 
-      res.status(201).json(formatFile(file, room.password));
+      res.status(201).json(formatFile(file, room.password, true));
       return;
-    } catch (err) {
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Storage write failed";
       req.log.error({ err }, "Room file upload failed");
-      res.status(500).json({ error: "Failed to store room file" });
+      res.status(500).json({ error: `Failed to store room file: ${message}` });
       return;
+    } finally {
+      removeTempFile(req.file.path);
     }
   }
 
@@ -1227,7 +1530,7 @@ router.post("/rooms/:id/files", upload.single("file"), async (req, res) => {
       res.status(404).json({ error: "File not found" });
       return;
     }
-    res.status(200).json(formatFile(file, room.password));
+    res.status(200).json(formatFile(file, room.password, true));
     return;
   }
 
@@ -1238,6 +1541,7 @@ router.post("/rooms/:id/files", upload.single("file"), async (req, res) => {
   }
 
   const { originalName, size, mimeType, storagePath, shareToken } = parsed.data;
+  const resolvedMime = resolveMimeType(originalName, mimeType);
   const id = randomUUID();
 
   // File inherits room's 3-day dissolution expiration
@@ -1247,7 +1551,7 @@ router.post("/rooms/:id/files", upload.single("file"), async (req, res) => {
       id,
       originalName,
       size,
-      mimeType,
+      mimeType: resolvedMime,
       storagePath,
       shareToken,
       folderId: room.id,
@@ -1255,7 +1559,7 @@ router.post("/rooms/:id/files", upload.single("file"), async (req, res) => {
     })
     .returning();
 
-  res.status(201).json(formatFile(file, room.password));
+  res.status(201).json(formatFile(file, room.password, true));
 });
 
 // ── PATCH /api/rooms/:id/files/:fileId (Rename / Edit Room File) ───────────
@@ -1434,17 +1738,84 @@ router.delete("/rooms/:id", async (req, res) => {
 
   await db.delete(filesTable).where(eq(filesTable.folderId, room.id));
   await db.delete(textMessagesTable).where(eq(textMessagesTable.folderId, room.id));
-  await db.delete(foldersTable).where(eq(foldersTable.id, room.id));
 
-  roomCanvasStore.delete(room.id);
-  roomDocStore.delete(room.id);
+  let caps = { webrtc: false, collab: false, blobs: false };
+  try {
+    caps = await ensureSchema();
+  } catch (err) {
+    logger.warn({ err, roomId: room.id }, "Schema check failed during room deletion");
+  }
+  if (caps.collab) {
+    await db.delete(roomCollabStateTable).where(eq(roomCollabStateTable.roomId, room.id));
+  }
+  if (caps.webrtc) {
+    await db.delete(webrtcRoomPeersTable).where(eq(webrtcRoomPeersTable.roomId, room.id));
+    await db.delete(webrtcSignalsTable).where(eq(webrtcSignalsTable.roomId, room.id));
+  }
+  memCollabStore.delete(`canvas:${room.id}`);
+  memCollabStore.delete(`doc:${room.id}`);
+  const pdfPrefix = `pdf:${room.id}:`;
+  for (const key of Array.from(memCollabStore.keys())) {
+    if (key.startsWith(pdfPrefix)) {
+      memCollabStore.delete(key);
+    }
+  }
+
+  await db.delete(foldersTable).where(eq(foldersTable.id, room.id));
 
   res.status(204).send();
 });
 
-// In-memory ephemeral stores for active room collaborative whiteboard & document
-const roomCanvasStore = new Map<string, string>();
-const roomDocStore = new Map<string, { title: string; content: string; updatedAt: string }>();
+const memCollabStore = new Map<string, string>();
+let warnedCollabFallback = false;
+
+async function canUseCollabTable(): Promise<boolean> {
+  try {
+    const caps = await ensureSchema();
+    if (!caps.collab && !warnedCollabFallback) {
+      warnedCollabFallback = true;
+      logger.warn("Collab state table unavailable; falling back to volatile in-memory storage");
+    }
+    return caps.collab;
+  } catch (err) {
+    if (!warnedCollabFallback) {
+      warnedCollabFallback = true;
+      logger.warn({ err }, "Collab schema check failed; falling back to volatile in-memory storage");
+    }
+    return false;
+  }
+}
+
+async function getCollabPayload(key: string): Promise<string | undefined> {
+  if (await canUseCollabTable()) {
+    const [state] = await db
+      .select({ payload: roomCollabStateTable.payload })
+      .from(roomCollabStateTable)
+      .where(eq(roomCollabStateTable.key, key));
+    return state?.payload;
+  }
+  return memCollabStore.get(key);
+}
+
+async function setCollabPayload(key: string, roomId: string, kind: string, payload: string): Promise<void> {
+  if (await canUseCollabTable()) {
+    await db
+      .insert(roomCollabStateTable)
+      .values({
+        key,
+        roomId,
+        kind,
+        payload,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: roomCollabStateTable.key,
+        set: { payload, updatedAt: new Date() },
+      });
+    return;
+  }
+  memCollabStore.set(key, payload);
+}
 
 // ── GET /api/rooms/:id/canvas (Fetch collaborative whiteboard state) ────────
 router.get("/rooms/:id/canvas", async (req, res) => {
@@ -1453,8 +1824,8 @@ router.get("/rooms/:id/canvas", async (req, res) => {
     res.status(404).json({ error: "Room not found or access denied" });
     return;
   }
-  const canvasData = roomCanvasStore.get(room.id) || "[]";
-  res.json({ canvasData });
+  const payload = await getCollabPayload(`canvas:${room.id}`);
+  res.json({ canvasData: payload || "[]" });
 });
 
 // ── POST /api/rooms/:id/canvas (Save collaborative whiteboard state) ───────
@@ -1466,7 +1837,7 @@ router.post("/rooms/:id/canvas", async (req, res) => {
   }
   const { canvasData } = req.body;
   if (typeof canvasData === "string") {
-    roomCanvasStore.set(room.id, canvasData);
+    await setCollabPayload(`canvas:${room.id}`, room.id, "canvas", canvasData);
   }
   res.json({ success: true });
 });
@@ -1478,12 +1849,22 @@ router.get("/rooms/:id/document", async (req, res) => {
     res.status(404).json({ error: "Room not found or access denied" });
     return;
   }
-  const doc = roomDocStore.get(room.id) || {
+  const payload = await getCollabPayload(`doc:${room.id}`);
+
+  if (payload) {
+    try {
+      res.json(JSON.parse(payload));
+      return;
+    } catch (err) {
+      logger.warn({ err, roomId: room.id }, "Corrupted room document payload; returning default template");
+    }
+  }
+
+  res.json({
     title: `${room.name} Collaboration Scratchpad`,
     content: `# ${room.name} Shared Scratchpad\n\nCollaborative document shared between room members.\n\n- [ ] Review sprint assets\n- [ ] Finalize specs\n- [ ] Export deliverables\n\n\`\`\`ts\n// Live concurrent code notes\nconsole.log("Ready for deployment");\n\`\`\``,
     updatedAt: new Date().toISOString(),
-  };
-  res.json(doc);
+  });
 });
 
 // ── PUT /api/rooms/:id/document (Update shared collaborative markdown doc) ──
@@ -1499,12 +1880,9 @@ router.put("/rooms/:id/document", async (req, res) => {
     content: typeof content === "string" ? content : "",
     updatedAt: new Date().toISOString(),
   };
-  roomDocStore.set(room.id, updatedDoc);
+  await setCollabPayload(`doc:${room.id}`, room.id, "doc", JSON.stringify(updatedDoc));
   res.json(updatedDoc);
 });
-
-// Ephemeral store for room PDF annotations: Map<`${roomId}:${fileId}`, string>
-const roomPdfAnnotationsStore = new Map<string, string>();
 
 // ── GET /api/rooms/:id/pdf-annotations/:fileId (Fetch live annotations) ────
 router.get("/rooms/:id/pdf-annotations/:fileId", async (req, res) => {
@@ -1514,9 +1892,8 @@ router.get("/rooms/:id/pdf-annotations/:fileId", async (req, res) => {
     return;
   }
   const { fileId } = req.params;
-  const key = `${room.id}:${fileId}`;
-  const annotations = roomPdfAnnotationsStore.get(key) || "[]";
-  res.json({ annotations });
+  const payload = await getCollabPayload(`pdf:${room.id}:${fileId}`);
+  res.json({ annotations: payload || "[]" });
 });
 
 // ── POST /api/rooms/:id/pdf-annotations/:fileId (Save live annotations) ───
@@ -1528,9 +1905,8 @@ router.post("/rooms/:id/pdf-annotations/:fileId", async (req, res) => {
   }
   const { fileId } = req.params;
   const { annotations } = req.body;
-  const key = `${room.id}:${fileId}`;
   if (typeof annotations === "string") {
-    roomPdfAnnotationsStore.set(key, annotations);
+    await setCollabPayload(`pdf:${room.id}:${fileId}`, room.id, "pdf", annotations);
   }
   res.json({ success: true });
 });
@@ -1538,42 +1914,63 @@ router.post("/rooms/:id/pdf-annotations/:fileId", async (req, res) => {
 // ── PUT /api/files/:id/expires ─────────────────────────────────────────────
 router.put("/files/:id/expires", async (req, res) => {
   const { id } = req.params;
-  const { expiresAt } = req.body;
-  
+  const { expiresAt } = req.body || {};
+
+  const [existing] = await db.select().from(filesTable).where(eq(filesTable.id, id));
+  if (!existing) {
+    res.status(404).json({ error: "File not found" });
+    return;
+  }
+
+  let parentFolder: { id: string; password: string | null; shareToken: string | null } | null = null;
+  if (existing.folderId) {
+    const [folder] = await db
+      .select({ id: foldersTable.id, password: foldersTable.password, shareToken: foldersTable.shareToken })
+      .from(foldersTable)
+      .where(eq(foldersTable.id, existing.folderId));
+    parentFolder = folder || null;
+  }
+
+  if (!(await authorizeFileAccess(req, existing, parentFolder))) {
+    res.status(401).json({ error: "Password required to update file expiration" });
+    return;
+  }
+
   const expiryDate = expiresAt ? new Date(expiresAt) : null;
-  
+
   const [updated] = await db
     .update(filesTable)
     .set({ expiresAt: expiryDate })
     .where(eq(filesTable.id, id))
     .returning();
-    
-  if (!updated) {
-    res.status(404).json({ error: "File not found" });
-    return;
-  }
-  
-  res.json(formatFile(updated));
+
+  res.json(formatFile(updated, parentFolder?.password || null, true));
 });
 
 // ── PUT /api/folders/:id/expires ───────────────────────────────────────────
 router.put("/folders/:id/expires", async (req, res) => {
   const { id } = req.params;
-  const { expiresAt } = req.body;
-  
+  const { expiresAt } = req.body || {};
+
+  const [existing] = await db.select().from(foldersTable).where(eq(foldersTable.id, id));
+  if (!existing) {
+    res.status(404).json({ error: "Folder not found" });
+    return;
+  }
+
+  if (!(await authorizeFolderAccess(req, existing))) {
+    res.status(401).json({ error: "Password required to update folder expiration" });
+    return;
+  }
+
   const expiryDate = expiresAt ? new Date(expiresAt) : null;
-  
+
   const [updated] = await db
     .update(foldersTable)
     .set({ expiresAt: expiryDate })
     .where(eq(foldersTable.id, id))
     .returning();
-    
-  if (!updated) {
-    res.status(404).json({ error: "Folder not found" });
-    return;
-  }
-  
+
   // If the folder's expiration date was updated, update all the files inside this folder as well
   if (expiryDate) {
     await db
@@ -1581,7 +1978,7 @@ router.put("/folders/:id/expires", async (req, res) => {
       .set({ expiresAt: expiryDate })
       .where(eq(filesTable.folderId, id));
   }
-  
+
   res.json(formatFolder(updated));
 });
 

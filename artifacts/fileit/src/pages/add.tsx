@@ -19,6 +19,7 @@ import {
   ClipboardPaste,
   Undo2,
   X,
+  AlertCircle,
 } from "lucide-react";
 
 const LANGUAGES = [
@@ -97,6 +98,9 @@ export default function AddPage() {
   const [autoDetected, setAutoDetected] = useState<string | null>(null);
   const [userManuallySelectedLang, setUserManuallySelectedLang] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [savedFeedback, setSavedFeedback] = useState(false);
+  const [beamedFeedback, setBeamedFeedback] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [selectedFolderId, setSelectedFolderId] = useState<string>("");
   const [recentSaved, setRecentSaved] = useState<SessionSavedEntry[]>([]);
 
@@ -198,6 +202,7 @@ export default function AddPage() {
 
   const handleSave = async () => {
     if (!content.trim() || createMessage.isPending) return;
+    setSaveError(null);
 
     try {
       const langToSave = mode === "code" ? selectedLanguage : "plaintext";
@@ -230,14 +235,17 @@ export default function AddPage() {
       setTitle("");
       setUserManuallySelectedLang(false);
       setAutoDetected(null);
+      setSavedFeedback(true);
+      window.setTimeout(() => setSavedFeedback(false), 1800);
 
       toast({
         title: "Saved to Vault",
-        description: `"${finalTitle}" added. Ready for your next entry.`,
+        description: `"${finalTitle}" added.`,
       });
 
       textareaRef.current?.focus();
     } catch {
+      setSaveError("Could not store entry in your vault. Check connection and try again.");
       toast({
         variant: "destructive",
         title: "Failed to save",
@@ -297,6 +305,8 @@ export default function AddPage() {
   const handleBeamToPeer = () => {
     if (!content.trim()) return;
     sendClipboardText(content.trim());
+    setBeamedFeedback(true);
+    window.setTimeout(() => setBeamedFeedback(false), 1800);
     toast({
       title: "Sent to peer",
       description: `Beamed directly to ${remoteDeviceName || "connected device"}.`,
@@ -305,10 +315,15 @@ export default function AddPage() {
 
   const handleCopy = async () => {
     if (!content.trim()) return;
-    await navigator.clipboard.writeText(content);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
-    toast({ title: "Copied to clipboard" });
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+      toast({ title: "Copied to clipboard" });
+    } catch {
+      setSaveError("Clipboard write was blocked by your browser.");
+      toast({ variant: "destructive", title: "Could not copy to clipboard" });
+    }
   };
 
   const linesCount = content ? content.split("\n").length : 0;
@@ -479,6 +494,27 @@ export default function AddPage() {
             />
           </div>
 
+          {/* Inline Contextual Error Banner */}
+          {saveError && (
+            <div
+              role="alert"
+              className="px-4 sm:px-6 py-2.5 border-t border-destructive/30 bg-destructive/10 text-destructive flex items-center justify-between gap-3 text-xs"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate font-medium">{saveError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaveError(null)}
+                className="p-1 rounded-md hover:bg-destructive/15 shrink-0"
+                aria-label="Dismiss error"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Integrated Footer Bar */}
           <div className="px-4 sm:px-6 py-3 border-t border-border/60 bg-secondary/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             {/* Quiet Tabular Metrics */}
@@ -541,19 +577,33 @@ export default function AddPage() {
                   className="h-9 px-3 rounded-lg text-xs font-medium gap-1.5 border-emerald-500/40 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 whitespace-nowrap shrink-0"
                   title={`Send directly to ${remoteDeviceName || "peer"}`}
                 >
-                  <Radio className="w-3.5 h-3.5" />
-                  <span>Beam</span>
+                  {beamedFeedback ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                  ) : (
+                    <Radio className="w-3.5 h-3.5" />
+                  )}
+                  <span>{beamedFeedback ? "Sent" : "Beam"}</span>
                 </Button>
               )}
 
               <Button
                 type="button"
                 onClick={handleSave}
-                disabled={createMessage.isPending || !content.trim()}
+                disabled={createMessage.isPending || (!content.trim() && !savedFeedback)}
                 className="h-9 px-5 rounded-lg text-xs font-semibold gap-1.5 bg-primary text-primary-foreground hover:bg-primary/90 whitespace-nowrap shrink-0"
               >
-                <Send className="w-3.5 h-3.5" />
-                <span>{createMessage.isPending ? "Saving..." : "Save to Vault"}</span>
+                {savedFeedback ? (
+                  <Check className="w-3.5 h-3.5" />
+                ) : (
+                  <Send className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {createMessage.isPending
+                    ? "Saving..."
+                    : savedFeedback
+                    ? "Saved"
+                    : "Save to Vault"}
+                </span>
               </Button>
             </div>
           </div>

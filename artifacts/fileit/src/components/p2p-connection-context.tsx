@@ -1069,7 +1069,14 @@ export function P2PConnectionProvider({ children }: { children: React.ReactNode 
   }, [sendDataChannelMessage, startTransfer, updateTransferProgress, completeTransfer, toast]);
 
   const clearReceivedItems = useCallback(() => {
-    setReceivedItems([]);
+    setReceivedItems((prev) => {
+      prev.forEach((item) => {
+        if (item.blobUrl) {
+          URL.revokeObjectURL(item.blobUrl);
+        }
+      });
+      return [];
+    });
   }, []);
 
   return (

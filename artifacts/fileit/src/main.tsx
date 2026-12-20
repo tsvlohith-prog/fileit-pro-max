@@ -19,7 +19,30 @@ try {
   // Ignore storage access errors in sandboxed iframes
 }
 
+// Recover once if a stale cached chunk/dep fails to load after a rebuild
+try {
+  window.addEventListener('vite:preloadError', (event) => {
+    event.preventDefault();
+    const key = 'fileit_preload_reload_once';
+    try {
+      if (!window.sessionStorage.getItem(key)) {
+        window.sessionStorage.setItem(key, '1');
+        window.location.reload();
+      }
+    } catch {
+      window.location.reload();
+    }
+  });
+} catch {
+  // Ignore listener errors in restricted environments
+}
+
 const rootEl = document.getElementById('root');
 if (rootEl) {
-  createRoot(rootEl).render(<App />);
+  try {
+    createRoot(rootEl).render(<App />);
+  } catch (err) {
+    console.error('Failed to mount Fileit:', err);
+    rootEl.textContent = 'Fileit failed to start. Please reload the page.';
+  }
 }

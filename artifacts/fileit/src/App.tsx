@@ -1,11 +1,11 @@
 import { Switch, Route, Router as WouterRouter } from "wouter";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { DynamicBubbleProvider } from "@/components/dynamic-bubble-context";
 import { DynamicBubbleBar } from "@/components/dynamic-bubble-bar";
 import { P2PConnectionProvider } from "@/components/p2p-connection-context";
 import { ErrorBoundary } from "@/components/error-boundary";
+import { UploadQueueProvider } from "@/components/upload-queue-context";
 import NotFound from "@/pages/not-found";
 import Home from "@/pages/home";
 import AddPage from "@/pages/add";
@@ -54,11 +54,12 @@ function App() {
         <TooltipProvider>
           <DynamicBubbleProvider>
             <P2PConnectionProvider>
-              <WouterRouter base={baseUrl}>
-                <Router />
-                <DynamicBubbleBar />
-              </WouterRouter>
-              <Toaster />
+              <UploadQueueProvider>
+                <WouterRouter base={baseUrl}>
+                  <Router />
+                  <DynamicBubbleBar />
+                </WouterRouter>
+              </UploadQueueProvider>
             </P2PConnectionProvider>
           </DynamicBubbleProvider>
         </TooltipProvider>

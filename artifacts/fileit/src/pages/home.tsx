@@ -19,9 +19,9 @@ import { FileCard, FileCardSkeleton } from "@/components/file-card";
 import { FolderCard } from "@/components/folder-card";
 import { FolderShareDialog } from "@/components/folder-share-dialog";
 import { TextMessageCard } from "@/components/text-message-card";
-import { useUpload } from "@/hooks/use-upload";
+import { useUploadQueue } from "@/components/upload-queue-context";
+import { UploadQueuePanel } from "@/components/upload-queue-panel";
 import { ChangeExpirationDialog } from "@/components/change-expiration-dialog";
-import { GoogleDriveModal } from "@/components/google-drive-modal";
 import { GlassmorphicUnlockModal } from "@/components/glassmorphic-unlock-modal";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -39,6 +39,8 @@ import {
   FolderPlus,
   FolderInput,
   Inbox,
+  Check,
+  AlertCircle,
 } from "lucide-react";
 import {
   Dialog,
@@ -76,9 +78,11 @@ export default function HomePage() {
   const [newFolderPassword, setNewFolderPassword] = useState("");
   const [newFolderDuration, setNewFolderDuration] = useState<string>("259200");
   const [folderToShare, setFolderToShare] = useState<FolderRecord | null>(null);
-  const [googleDriveOpen, setGoogleDriveOpen] = useState(false);
   const [unlockedFolders, setUnlockedFolders] = useState<Record<string, boolean>>({});
   const [folderToUnlock, setFolderToUnlock] = useState<any | null>(null);
+  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [folderCreateError, setFolderCreateError] = useState<string | null>(null);
+  const [uploadSuccessFeedback, setUploadSuccessFeedback] = useState(false);
 
   // Hidden Drag-and-Drop Overlay States
   const [isWindowDragging, setIsWindowDragging] = useState(false);
@@ -91,7 +95,7 @@ export default function HomePage() {
   const [, setLocation] = useLocation();
   const [activeRoom] = useState(() => getActiveRoom());
 
-  const { uploadFile, isUploading, progress } = useUpload();
+  const { enqueueVaultFiles } = useUploadQueue();
   const deleteFile = useDeleteFile();
   const moveFile = useMoveFile();
   const createFolder = useCreateFolder();
@@ -221,19 +225,15 @@ export default function HomePage() {
       }
     };
 
-    const handleOsFilesToFolder = async (e: Event) => {
+    const handleOsFilesToFolder = (e: Event) => {
       const { files: droppedFiles, folderId, folderName } = (e as CustomEvent).detail;
       const list = Array.from(droppedFiles as FileList);
-      try {
-        for (const file of list) {
-          await uploadFile(file, folderId);
-        }
-        queryClient.invalidateQueries({ queryKey: ["/api/files"] });
-        queryClient.invalidateQueries({ queryKey: ["/api/folders"] });
-        toast({ title: "Uploaded to folder", description: `Added ${list.length} item(s) to "${folderName}".` });
-      } catch {
-        toast({ variant: "destructive", title: "Upload failed" });
-      }
+      if (list.length === 0) return;
+      enqueueVaultFiles(list, folderId, {
+        onAllSettled: () => {
+          toast({ title: "Folder upload finished", description: `Processed ${list.length} item(s) for "${folderName}".` });
+        },
+      });
     };
 
     window.addEventListener("file-drop-to-folder", handleFileMoveToFolder);
@@ -242,7 +242,7 @@ export default function HomePage() {
       window.removeEventListener("file-drop-to-folder", handleFileMoveToFolder);
       window.removeEventListener("os-files-drop-to-folder", handleOsFilesToFolder);
     };
-  }, [moveFile, uploadFile, queryClient, toast]);
+  }, [moveFile, enqueueVaultFiles, queryClient, toast]);
 
   // Hidden Full-Window Drag-and-Drop Listeners
   useEffect(() => {
@@ -286,7 +286,7 @@ export default function HomePage() {
       setIsWindowDragging(true);
     };
 
-    const handleDrop = async (e: DragEvent) => {
+    const handleDrop = (e: DragEvent) => {
       if (!isFileDrag(e)) {
         resetDragState();
         return;
@@ -296,19 +296,13 @@ export default function HomePage() {
 
       if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
         const droppedFiles = Array.from(e.dataTransfer.files);
-        try {
-          for (const file of droppedFiles) {
-            await uploadFile(file, currentFolderId || undefined);
-          }
-          queryClient.invalidateQueries({ queryKey: ["/api/files"] });
-          queryClient.invalidateQueries({ queryKey: ["/api/folders"] });
-        } catch {
-          toast({
-            variant: "destructive",
-            title: "Upload incomplete",
-            description: "Some files could not be uploaded.",
-          });
-        }
+        setVaultError(null);
+        enqueueVaultFiles(droppedFiles, currentFolderId || undefined, {
+          onFileSuccess: () => {
+            setUploadSuccessFeedback(true);
+            window.setTimeout(() => setUploadSuccessFeedback(false), 1800);
+          },
+        });
       }
     };
 
@@ -336,27 +330,25 @@ export default function HomePage() {
       window.removeEventListener("fileit-drag-cleanup", resetDragState);
       window.removeEventListener("fileit-island-drag-state", handleIslandDragState);
     };
-  }, [uploadFile, currentFolderId, queryClient, toast]);
+  }, [enqueueVaultFiles, currentFolderId]);
 
-  const handleManualFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleManualFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
     const selectedFiles = Array.from(e.target.files);
-    try {
-      for (const file of selectedFiles) {
-        await uploadFile(file, currentFolderId || undefined);
-      }
-      queryClient.invalidateQueries({ queryKey: ["/api/files"] });
-      queryClient.invalidateQueries({ queryKey: ["/api/folders"] });
-    } catch {
-      toast({ variant: "destructive", title: "Upload failed" });
-    } finally {
-      e.target.value = "";
-    }
+    setVaultError(null);
+    enqueueVaultFiles(selectedFiles, currentFolderId || undefined, {
+      onFileSuccess: () => {
+        setUploadSuccessFeedback(true);
+        window.setTimeout(() => setUploadSuccessFeedback(false), 1800);
+      },
+    });
+    e.target.value = "";
   };
 
   const handleCreateFolder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newFolderName.trim()) return;
+    setFolderCreateError(null);
 
     try {
       const expiresAt =
@@ -378,11 +370,13 @@ export default function HomePage() {
       setNewFolderPassword("");
       toast({ title: "Folder created", description: `"${newFolderName.trim()}" is ready.` });
     } catch {
+      setFolderCreateError("Could not create folder. Please try another name or retry.");
       toast({ variant: "destructive", title: "Failed to create folder" });
     }
   };
 
   const handleDeleteFile = async (id: string) => {
+    setVaultError(null);
     try {
       await deleteFile.mutateAsync({ id });
       queryClient.invalidateQueries({ queryKey: ["/api/files"] });
@@ -390,11 +384,13 @@ export default function HomePage() {
       setFileToDelete(null);
       toast({ title: "File deleted" });
     } catch {
+      setVaultError("Failed to delete file. Please try again.");
       toast({ variant: "destructive", title: "Failed to delete file" });
     }
   };
 
   const handleDeleteFolder = async (id: string) => {
+    setVaultError(null);
     try {
       await deleteFolder.mutateAsync({ id });
       queryClient.invalidateQueries({ queryKey: ["/api/folders"] });
@@ -405,21 +401,25 @@ export default function HomePage() {
       setFolderToDelete(null);
       toast({ title: "Folder deleted" });
     } catch {
+      setVaultError("Failed to delete folder. Please try again.");
       toast({ variant: "destructive", title: "Failed to delete folder" });
     }
   };
 
   const handleDeleteTextMessage = async (id: string) => {
+    setVaultError(null);
     try {
       await deleteTextMessage.mutateAsync({ id });
       queryClient.invalidateQueries({ queryKey: ["/api/text-messages"] });
       toast({ title: "Entry deleted" });
     } catch {
+      setVaultError("Failed to delete entry. Please try again.");
       toast({ variant: "destructive", title: "Failed to delete entry" });
     }
   };
 
   const handleMoveToFolder = async (fileId: string, folderId: string | null) => {
+    setVaultError(null);
     try {
       await moveFile.mutateAsync({ id: fileId, data: { folderId } });
       queryClient.invalidateQueries({ queryKey: ["/api/files"] });
@@ -427,6 +427,7 @@ export default function HomePage() {
       setFileToMove(null);
       toast({ title: "File moved" });
     } catch {
+      setVaultError("Failed to move file to the selected folder.");
       toast({ variant: "destructive", title: "Failed to move file" });
     }
   };
@@ -565,8 +566,12 @@ export default function HomePage() {
               onClick={() => fileInputRef.current?.click()}
               className="h-9 px-3.5 rounded-lg text-xs font-medium gap-1.5 whitespace-nowrap shrink-0"
             >
-              <UploadCloud className="w-3.5 h-3.5" />
-              <span>Upload</span>
+              {uploadSuccessFeedback ? (
+                <Check className="w-3.5 h-3.5 text-emerald-500" />
+              ) : (
+                <UploadCloud className="w-3.5 h-3.5" />
+              )}
+              <span>{uploadSuccessFeedback ? "Uploaded" : "Upload"}</span>
             </Button>
 
             <Link href="/add">
@@ -581,21 +586,29 @@ export default function HomePage() {
           </div>
         </header>
 
-        {/* Live Upload Progress Strip */}
-        {isUploading && (
-          <div className="rounded-xl border border-border/80 bg-card p-3.5 space-y-2">
-            <div className="flex items-center justify-between text-xs font-medium">
-              <span className="text-foreground">Uploading files...</span>
-              <span className="font-mono tabular-nums text-muted-foreground">{progress}%</span>
+        {/* Contextual Inline Vault Error Strip */}
+        {vaultError && (
+          <div
+            role="alert"
+            className="rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-xs text-destructive flex items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span className="font-medium truncate">{vaultError}</span>
             </div>
-            <div className="h-1.5 w-full rounded-full bg-secondary overflow-hidden">
-              <div
-                className="h-full bg-primary transition-all duration-200 rounded-full"
-                style={{ width: `${progress}%` }}
-              />
-            </div>
+            <button
+              type="button"
+              onClick={() => setVaultError(null)}
+              className="p-1 rounded-md hover:bg-destructive/15 shrink-0"
+              aria-label="Dismiss error"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
+
+        {/* Resilient Per-File Upload Queue with Manual Retry */}
+        <UploadQueuePanel scope="vault" />
 
         {/* Folders Strip (Only at Root) */}
         {!currentFolderId && displayFolders.length > 0 && (
@@ -863,9 +876,25 @@ export default function HomePage() {
                   ))}
                 </div>
               </div>
+              {folderCreateError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-center gap-2"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{folderCreateError}</span>
+                </div>
+              )}
             </div>
             <DialogFooter className="gap-2 sm:gap-0">
-              <Button type="button" variant="outline" onClick={() => setCreateFolderOpen(false)}>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setCreateFolderOpen(false);
+                  setFolderCreateError(null);
+                }}
+              >
                 Cancel
               </Button>
               <Button type="submit" disabled={!newFolderName.trim() || createFolder.isPending}>
@@ -990,29 +1019,28 @@ export default function HomePage() {
           isFolder={true}
           onCancel={() => setFolderToUnlock(null)}
           onUnlock={async (enteredPwd) => {
-            if (enteredPwd === folderToUnlock.password) {
+            try {
+              const res = await fetch(`/api/folders/${folderToUnlock.id}/unlock`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ password: enteredPwd }),
+              });
+              if (!res.ok) {
+                toast({ variant: "destructive", title: "Incorrect password" });
+                return false;
+              }
               setUnlockedFolders((prev) => ({ ...prev, [folderToUnlock.id]: true }));
               setCurrentFolderId(folderToUnlock.id);
               setFolderToUnlock(null);
               toast({ title: "Folder unlocked" });
               return true;
+            } catch {
+              toast({ variant: "destructive", title: "Could not verify password" });
+              return false;
             }
-            toast({ variant: "destructive", title: "Incorrect password" });
-            return false;
           }}
         />
       )}
-
-      {/* Google Drive Modal */}
-      <GoogleDriveModal
-        open={googleDriveOpen}
-        onOpenChange={setGoogleDriveOpen}
-        onImportFile={async (file) => {
-          await uploadFile(file, currentFolderId || undefined);
-          queryClient.invalidateQueries({ queryKey: ["/api/files"] });
-          queryClient.invalidateQueries({ queryKey: ["/api/folders"] });
-        }}
-      />
 
       <ChangeExpirationDialog />
     </Layout>

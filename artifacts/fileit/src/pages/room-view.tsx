@@ -36,6 +36,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
 import { FullscreenPreviewModal } from "@/components/fullscreen-preview-modal";
+import { UniversalFilePreview } from "@/components/universal-file-preview";
+import { useUploadQueue } from "@/components/upload-queue-context";
+import { UploadQueuePanel } from "@/components/upload-queue-panel";
 import { RoomCanvas } from "@/components/room-canvas";
 import { RoomMarkdownEditor } from "@/components/room-markdown-editor";
 import { RoomPdfCollaborator } from "@/components/room-pdf-collaborator";
@@ -118,7 +121,10 @@ export default function RoomViewPage() {
   const [newFileName, setNewFileName] = useState("");
 
   // Upload state
-  const [isUploading, setIsUploading] = useState(false);
+  const { enqueueRoomFiles, items: uploadQueueItems } = useUploadQueue();
+  const isUploading = uploadQueueItems.some(
+    (item) => item.scope === "room" && item.roomId === roomId && item.status === "uploading"
+  );
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // ── P2P Wi-Fi Mesh Network State ──────────────────────────────────────────
@@ -245,32 +251,20 @@ export default function RoomViewPage() {
     }
   };
 
-  // Upload Files to Room Vault
-  const handleUploadFiles = async (fileList: FileList | File[]) => {
-    if (!room || !fileList || fileList.length === 0) return;
-    setIsUploading(true);
-
+  // Upload Files to Room Vault (via shared resilient queue with per-file Retry)
+  const handleUploadFiles = (fileList: FileList | File[]) => {
+    if (!room || !roomId || !fileList || fileList.length === 0) return;
     const filesArray = Array.from(fileList);
-    for (const file of filesArray) {
-      try {
-        const formData = new FormData();
-        formData.append("file", file);
-
-        const res = await fetch(`/api/rooms/${roomId}/files`, {
-          method: "POST",
-          headers: { "x-room-token": room.shareToken },
-          body: formData,
-        });
-
-        if (res.ok) {
-          addAuditEvent(`Uploaded: ${file.name}`);
-        }
-      } catch {}
+    enqueueRoomFiles(filesArray, roomId, room.shareToken, (fileName) => {
+      addAuditEvent(`Uploaded: ${fileName}`);
+      fetchRoomData();
+    });
+    if (workspaceMode !== "files" && workspaceMode !== "pdf") {
+      setWorkspaceMode("files");
     }
-
-    setIsUploading(false);
-    toast({ title: "Files Stored in Vault", description: `Added ${filesArray.length} items to room.` });
-    fetchRoomData();
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
   };
 
   // Rename File
@@ -565,14 +559,16 @@ export default function RoomViewPage() {
                     <Button
                       size="sm"
                       onClick={() => fileInputRef.current?.click()}
-                      disabled={isUploading}
                       className="h-8 rounded-xl text-xs font-bold gap-1.5 bg-primary text-primary-foreground"
                     >
                       <FileUp className="w-3.5 h-3.5" />
-                      <span>{isUploading ? "Uploading..." : "Add Files"}</span>
+                      <span>{isUploading ? "Add More" : "Add Files"}</span>
                     </Button>
                   </div>
                 </div>
+
+                {/* Resilient Room Upload Queue with Manual Retry */}
+                <UploadQueuePanel scope="room" roomId={roomId} />
 
                 {/* Files Grid */}
                 {files.length === 0 ? (
@@ -777,8 +773,26 @@ export default function RoomViewPage() {
           fileName={previewFile.originalName}
           fileSize={previewFile.size}
           mimeType={previewFile.mimeType}
-          downloadUrl={`/api/files/${previewFile.id}/download?token=${previewFile.shareToken}`}
-        />
+          downloadUrl={`/api/files/${previewFile.id}/download?token=${previewFile.shareToken}&download=1`}
+        >
+          <div className="w-full h-full flex items-start justify-center p-2 overflow-auto">
+            <UniversalFilePreview
+              url={`/api/files/${previewFile.id}/download?token=${previewFile.shareToken}`}
+              fileName={previewFile.originalName}
+              mimeType={previewFile.mimeType}
+              size={previewFile.size}
+              shareUrl={`${window.location.origin}/api/files/${previewFile.id}/download?token=${previewFile.shareToken}`}
+              onDownload={() => {
+                const a = document.createElement("a");
+                a.href = `/api/files/${previewFile.id}/download?token=${previewFile.shareToken}&download=1`;
+                a.download = previewFile.originalName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+              }}
+            />
+          </div>
+        </FullscreenPreviewModal>
       )}
 
       {/* Export & Multi-App Share Dialog */}

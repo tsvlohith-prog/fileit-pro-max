@@ -15,6 +15,7 @@ import {
   EyeOff,
   LogOut,
   ExternalLink,
+  AlertCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -46,11 +47,13 @@ export default function RoomsHubPage() {
   const [joinToken, setJoinToken] = useState("");
   const [joinViaQr, setJoinViaQr] = useState(false);
   const [isJoining, setIsJoining] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
 
   // Create Form State
   const [createName, setCreateName] = useState("");
   const [createPassword, setCreatePassword] = useState("");
   const [isCreating, setIsCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
 
   // Check active room and auto-redirect unless user explicitly requested directory
   useEffect(() => {
@@ -71,7 +74,9 @@ export default function RoomsHubPage() {
   // Handle Join Secret Room
   const handleJoin = async (e: React.FormEvent) => {
     e.preventDefault();
+    setJoinError(null);
     if (joinViaQr && !joinToken.trim()) {
+      setJoinError("Please enter the QR token or scan the room QR code.");
       toast({
         title: "Token required",
         description: "Please enter the QR token or scan the room QR code.",
@@ -80,6 +85,7 @@ export default function RoomsHubPage() {
       return;
     }
     if (!joinViaQr && (!joinName.trim() || !joinPassword.trim())) {
+      setJoinError("Both Room Name and Room Password are required.");
       toast({
         title: "Missing credentials",
         description: "Both Room Name and Room Password are required.",
@@ -126,6 +132,7 @@ export default function RoomsHubPage() {
       setLocation(`/rooms/${data.id}`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Invalid room credentials or room has dissolved";
+      setJoinError(msg);
       toast({
         title: "Access Denied",
         description: msg,
@@ -139,7 +146,9 @@ export default function RoomsHubPage() {
   // Handle Create Secret Room (3-Day Dissolution)
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    setCreateError(null);
     if (!createName.trim() || !createPassword.trim()) {
+      setCreateError("Please provide both a Room Name and Room Password.");
       toast({
         title: "Required Fields",
         description: "Please provide both a Room Name and Room Password.",
@@ -185,6 +194,7 @@ export default function RoomsHubPage() {
       setLocation(`/rooms/${data.id}`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to create private room";
+      setCreateError(msg);
       toast({
         title: "Creation Error",
         description: msg,
@@ -375,6 +385,16 @@ export default function RoomsHubPage() {
                     </div>
                   )}
 
+                  {joinError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive flex items-center gap-2"
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span className="font-medium">{joinError}</span>
+                    </div>
+                  )}
+
                   <Button
                     type="submit"
                     disabled={isJoining}
@@ -450,6 +470,16 @@ export default function RoomsHubPage() {
                       from the server after exactly 72 hours (3 days). Zero forensic trace will remain.
                     </p>
                   </div>
+
+                  {createError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive flex items-center gap-2"
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span className="font-medium">{createError}</span>
+                    </div>
+                  )}
 
                   <Button
                     type="submit"

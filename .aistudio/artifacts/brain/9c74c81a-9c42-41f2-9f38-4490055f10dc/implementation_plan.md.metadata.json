@@ -1,0 +1,6 @@
+{
+  "summary":  "Implementation plan to remove floating in-website toast notifications and replace them with Fileit Island ephemeral status pulses (waking briefly from minimized-line state and auto-returning) paired with inline button confirmation states and contextual inline error messages near forms and actions.",
+  "updatedAt":  "2026-11-24T11:31:40.796033869Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

@@ -8,6 +8,8 @@ import {
   RefreshCw,
   ShieldCheck,
   Trash2,
+  AlertCircle,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useP2PConnection } from "@/components/p2p-connection-context";
@@ -40,6 +42,9 @@ export function LiveClipboardBox() {
   const [isDirty, setIsDirty] = useState(false);
   const [flashReceived, setFlashReceived] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [syncedFeedback, setSyncedFeedback] = useState(false);
+  const [pushedFeedback, setPushedFeedback] = useState(false);
+  const [inlineError, setInlineError] = useState<string | null>(null);
   const lastSeenItemIdRef = useRef<string | null>(null);
 
   // Automatically populate the Live Shared Clipboard Box whenever new synced text arrives
@@ -50,6 +55,7 @@ export function LiveClipboardBox() {
 
     setBoxText(latestItem.content);
     setIsDirty(false);
+    setInlineError(null);
 
     if (latestItem.direction === "received") {
       setFlashReceived(true);
@@ -60,21 +66,45 @@ export function LiveClipboardBox() {
 
   const handleCopyText = async (text: string, id: string) => {
     if (!text) return;
+    setInlineError(null);
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
       window.setTimeout(() => setCopiedId(null), 1600);
       toast({ title: "Copied to clipboard" });
     } catch {
+      setInlineError("Browser blocked clipboard write. Tap inside the page and retry.");
       toast({ variant: "destructive", title: "Could not write to clipboard" });
+    }
+  };
+
+  const handleManualSyncNow = async () => {
+    setInlineError(null);
+    const synced = await syncLocalClipboardNow("manual");
+    if (synced) {
+      setSyncedFeedback(true);
+      window.setTimeout(() => setSyncedFeedback(false), 1600);
+    } else if (clipboardPermissionState === "denied") {
+      setInlineError("Clipboard read is blocked by browser permissions. Paste directly in the box below.");
+    }
+  };
+
+  const handleRequestPermission = async () => {
+    setInlineError(null);
+    const granted = await requestClipboardPermission();
+    if (!granted) {
+      setInlineError("Clipboard permission was denied. You can still paste or type directly below.");
     }
   };
 
   const handlePushBox = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!isConnected || !boxText.trim()) return;
+    setInlineError(null);
     sendClipboardText(boxText.trim());
     setIsDirty(false);
+    setPushedFeedback(true);
+    window.setTimeout(() => setPushedFeedback(false), 1600);
     toast({
       title: "Pushed to connected device",
       description: `Synced with ${remoteDeviceName || "paired device"}.`,
@@ -134,7 +164,7 @@ export function LiveClipboardBox() {
               type="button"
               size="sm"
               variant="outline"
-              onClick={() => void requestClipboardPermission()}
+              onClick={() => void handleRequestPermission()}
               className="h-8 px-3 text-xs font-medium rounded-lg gap-1.5 whitespace-nowrap shrink-0"
             >
               <ShieldCheck className="w-3.5 h-3.5 text-primary" />
@@ -147,12 +177,16 @@ export function LiveClipboardBox() {
             size="sm"
             variant="outline"
             disabled={!isConnected}
-            onClick={() => void syncLocalClipboardNow("manual")}
+            onClick={() => void handleManualSyncNow()}
             className="h-8 px-3 text-xs font-medium rounded-lg gap-1.5 whitespace-nowrap shrink-0"
             title="Read your current OS clipboard and push to paired device"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Sync Now</span>
+            {syncedFeedback ? (
+              <Check className="w-3.5 h-3.5 text-emerald-500" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            <span>{syncedFeedback ? "Synced" : "Sync Now"}</span>
           </Button>
 
           <button
@@ -168,6 +202,27 @@ export function LiveClipboardBox() {
           </button>
         </div>
       </div>
+
+      {/* Inline Clipboard Error Banner */}
+      {inlineError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-destructive/10 border border-destructive/30 text-xs text-destructive"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate font-medium">{inlineError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setInlineError(null)}
+            className="p-0.5 rounded hover:bg-destructive/15 shrink-0"
+            aria-label="Dismiss clipboard error"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Pending OS Clipboard Write Banner (When browser blocked background/gesture write) */}
       {pendingOsClipboardItem && (
@@ -274,8 +329,12 @@ export function LiveClipboardBox() {
               disabled={!isConnected || !boxText.trim()}
               className="h-8 px-3.5 rounded-lg text-xs font-semibold gap-1.5 bg-primary text-primary-foreground hover:bg-primary/90 whitespace-nowrap"
             >
-              <Send className="w-3.5 h-3.5" />
-              <span>{isDirty ? "Send Update" : "Push to Peer"}</span>
+              {pushedFeedback ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Send className="w-3.5 h-3.5" />
+              )}
+              <span>{pushedFeedback ? "Sent" : isDirty ? "Send Update" : "Push to Peer"}</span>
             </Button>
           </div>
         </div>

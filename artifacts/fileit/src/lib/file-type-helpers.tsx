@@ -90,12 +90,12 @@ export function inspectFileType(filename: string, mimeType?: string): FileMetada
       badgeColor: "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30",
       icon: isIso ? <HardDrive className="w-5 h-5 text-amber-500" /> : <FileArchive className="w-5 h-5 text-amber-500" />,
       isArchive: true,
-      canPreviewInBrowser: !isIso,
+      canPreviewInBrowser: true,
     };
   }
 
-  // 3. Executables & Installers (DMG, EXE, DEB, RPM, PKG, MSI, BIN, APPIMAGE)
-  if (["dmg", "pkg", "exe", "msi", "deb", "rpm", "appimage", "bin"].includes(ext)) {
+  // 3. Executables & Installers (DMG, EXE, DEB, RPM, PKG, MSI, BIN, APPIMAGE, WASM)
+  if (["dmg", "pkg", "exe", "msi", "deb", "rpm", "appimage", "bin", "wasm"].includes(ext)) {
     let icon = <Box className="w-5 h-5 text-indigo-500" />;
     if (ext === "dmg" || ext === "pkg") icon = <FaApple className="w-5 h-5 text-slate-400" />;
     if (ext === "exe" || ext === "msi") icon = <FaWindows className="w-5 h-5 text-blue-500" />;
@@ -104,11 +104,11 @@ export function inspectFileType(filename: string, mimeType?: string): FileMetada
     return {
       category: "executable",
       extension: ext.toUpperCase(),
-      badgeLabel: `${ext.toUpperCase()} Package`,
+      badgeLabel: ext === "wasm" ? "WebAssembly (.WASM)" : `${ext.toUpperCase()} Package`,
       badgeColor: "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/30",
       icon,
-      isInstallable: true,
-      canPreviewInBrowser: false,
+      isInstallable: ext !== "wasm",
+      canPreviewInBrowser: true,
     };
   }
 
@@ -173,15 +173,35 @@ export function inspectFileType(filename: string, mimeType?: string): FileMetada
     };
   }
 
-  // 8. Documents (PDF, DOCX, DOC, EPUB)
+  // 8. Documents (PDF, DOCX, DOC, EPUB, RTF, ODT)
   if (["pdf", "docx", "doc", "epub", "rtf", "odt"].includes(ext) || mime === "application/pdf") {
+    const labelMap: Record<string, string> = {
+      pdf: "PDF Document",
+      docx: "Word Document",
+      doc: "Word Document (.DOC)",
+      epub: "EPUB eBook",
+      rtf: "Rich Text (.RTF)",
+      odt: "OpenDocument (.ODT)",
+    };
     return {
       category: "document",
       extension: ext.toUpperCase() || "DOC",
-      badgeLabel: ext === "pdf" ? "PDF Document" : "Word Document",
+      badgeLabel: labelMap[ext] || "Document",
       badgeColor: "bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30",
       icon: <FileText className="w-5 h-5 text-rose-500" />,
-      canPreviewInBrowser: ext === "pdf" || ext === "docx",
+      canPreviewInBrowser: true,
+    };
+  }
+
+  // 8b. Fonts (TTF, OTF, WOFF, WOFF2)
+  if (["ttf", "otf", "woff", "woff2"].includes(ext) || mime.startsWith("font/")) {
+    return {
+      category: "other",
+      extension: ext.toUpperCase() || "FONT",
+      badgeLabel: `Font (.${ext.toUpperCase()})`,
+      badgeColor: "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/30",
+      icon: <Sparkles className="w-5 h-5 text-indigo-500" />,
+      canPreviewInBrowser: true,
     };
   }
 
@@ -269,7 +289,6 @@ export function inspectFileType(filename: string, mimeType?: string): FileMetada
       "makefile",
       "graphql",
       "gql",
-      "wasm",
     ].includes(ext) ||
     mime.startsWith("text/") ||
     mime.includes("json") ||
@@ -295,6 +314,6 @@ export function inspectFileType(filename: string, mimeType?: string): FileMetada
     badgeLabel: ext ? `${ext.toUpperCase()} File` : "Binary File",
     badgeColor: "bg-muted text-muted-foreground border-border",
     icon: <File className="w-5 h-5 text-muted-foreground" />,
-    canPreviewInBrowser: false,
+    canPreviewInBrowser: true,
   };
 }

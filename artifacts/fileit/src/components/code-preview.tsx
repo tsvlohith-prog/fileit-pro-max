@@ -40,14 +40,18 @@ export function CodePreview({
   const [wordWrap, setWordWrap] = useState(true);
   const [fontSize, setFontSize] = useState<"sm" | "base" | "lg">("sm");
   const [searchQuery, setSearchQuery] = useState("");
+  const lowerName = fileName.toLowerCase();
+  const isMarkdown = lowerName.endsWith(".md") || lowerName.endsWith(".markdown");
+  const isHtml = lowerName.endsWith(".html") || lowerName.endsWith(".htm");
+  const isSvg = lowerName.endsWith(".svg");
+  const hasRenderedView = isMarkdown || isHtml || isSvg;
+  const isJson = lowerName.endsWith(".json");
   const [activeTab, setActiveTab] = useState<"rendered" | "code">(
-    fileName.toLowerCase().endsWith(".md") ? "rendered" : "code"
+    isMarkdown || isSvg ? "rendered" : "code"
   );
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   const meta = inspectFileType(fileName);
-  const isMarkdown = fileName.toLowerCase().endsWith(".md");
-  const isJson = fileName.toLowerCase().endsWith(".json");
   const targetUrl = url || fileUrl;
 
   const fetchContent = () => {
@@ -227,8 +231,8 @@ export function CodePreview({
 
         {/* Toolbar Controls */}
         <div className="flex items-center gap-1.5 flex-wrap">
-          {/* Markdown Switcher */}
-          {isMarkdown && (
+          {/* Rendered / Raw Switcher for Markdown, HTML, SVG */}
+          {hasRenderedView && (
             <div className="flex items-center bg-background rounded-lg border border-border p-0.5">
               <button
                 type="button"
@@ -309,6 +313,22 @@ export function CodePreview({
       {isMarkdown && activeTab === "rendered" ? (
         <div className="p-6 overflow-auto max-h-[70vh] bg-card">
           {renderSimpleMarkdown(content)}
+        </div>
+      ) : (isHtml || isSvg) && activeTab === "rendered" ? (
+        <div className="bg-white h-[70vh] w-full flex flex-col">
+          <div className="px-3 py-1.5 bg-secondary/40 border-b border-border text-[10px] font-mono text-muted-foreground">
+            Sandboxed preview (scripts disabled)
+          </div>
+          <iframe
+            title={`Preview of ${fileName}`}
+            sandbox=""
+            srcDoc={
+              isSvg
+                ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#f8fafc;">${content}</body></html>`
+                : content
+            }
+            className="w-full flex-1 border-0 bg-white"
+          />
         </div>
       ) : (
         <div className="flex-1 overflow-auto max-h-[70vh] flex text-xs font-mono bg-slate-950 text-slate-100 divide-x divide-slate-800">

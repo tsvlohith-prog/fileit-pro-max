@@ -1,0 +1,6 @@
+{
+  "summary": "Updated implementation plan to add double-tap (2-tap) file opening on mobile and desktop alongside the full-page horizontal-scroll mobile Word reader fix, bottom sheet / grouped desktop 3-dot file actions redesign, and single-scroll centered file viewer.",
+  "updatedAt": "2026-12-20T13:52:59.392733242Z",
+  "requestFeedback": true,
+  "userFacing": true
+}

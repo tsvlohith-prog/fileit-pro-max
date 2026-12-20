@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from "react";
+import { uploadFileToStorage } from "@/lib/storage";
 import {
   Pen,
   Highlighter,
@@ -458,15 +459,22 @@ export function RoomCanvas({ roomId, roomName, meshManager, onFileSavedToVault }
 
         const fileName = `whiteboard-${Date.now().toString().slice(-4)}.png`;
         const file = new File([blob], fileName, { type: "image/png" });
-
-        const formData = new FormData();
-        formData.append("file", file);
+        const { storagePath, shareToken } = await uploadFileToStorage(file);
 
         const token = getRoomToken(roomId);
         const res = await fetch(`/api/rooms/${roomId}/files`, {
           method: "POST",
-          headers: token ? { "x-room-token": token } : {},
-          body: formData,
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { "x-room-token": token } : {}),
+          },
+          body: JSON.stringify({
+            originalName: fileName,
+            size: file.size,
+            mimeType: "image/png",
+            storagePath,
+            shareToken,
+          }),
         });
 
         if (res.ok) {

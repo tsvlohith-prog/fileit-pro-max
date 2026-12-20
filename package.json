@@ -3,20 +3,19 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "workspaces": ["artifacts/*", "lib/*"],
+  "workspaces": ["artifacts/*", "lib/*", "scripts"],
   "scripts": {
-    "dev": "node ./dev.mjs",
-    "build": "node ./build.mjs",
+    "dev": "bash ./dev.sh",
+    "build": "npm run build --workspaces --if-present && rm -rf dist && mkdir -p dist/server && (cp -rf artifacts/fileit/dist/public/* dist/ 2>/dev/null || true) && (cp -rf artifacts/api-server/dist/* dist/server/ 2>/dev/null || true)",
     "start": "node server.ts",
     "lint": "tsc --noEmit --skipLibCheck"
   },
   "dependencies": {
     "@types/pg": "^8.23.1",
+    "docx-preview": "^0.4.1",
     "dotenv": "^18.0.1",
     "drizzle-kit": "^0.31.10",
     "drizzle-orm": "^0.45.2",
-    "firebase": "^12.19.0",
-    "firebase-admin": "^14.4.0",
     "jspdf": "^4.2.1",
     "jsqr": "^1.4.0",
     "pg": "^8.23.0"

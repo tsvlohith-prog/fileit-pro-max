@@ -3,7 +3,7 @@ import { useGetFileByToken, getGetFileByTokenQueryKey } from "@workspace/api-cli
 import { getFileDownloadUrl, getFileUrl } from "@/lib/storage";
 import { formatBytes } from "@/lib/utils";
 import { formatDistanceToNow } from "date-fns";
-import { Download, AlertCircle, ExternalLink, Copy, CheckCircle2 } from "lucide-react";
+import { Download, AlertCircle, Eye, Copy, CheckCircle2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { motion, AnimatePresence } from "framer-motion";
 import { QRCodeSVG } from "qrcode.react";
@@ -13,6 +13,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { FileitLogo } from "@/components/brand/FileitLogo";
 import { FileitLoader } from "@/components/brand/FileitLoader";
 import { GlassmorphicUnlockModal } from "@/components/glassmorphic-unlock-modal";
+import { FullscreenPreviewModal } from "@/components/fullscreen-preview-modal";
+import { UniversalFilePreview } from "@/components/universal-file-preview";
 import { inspectFileType } from "@/lib/file-type-helpers";
 
 export default function SharePage() {
@@ -21,6 +23,7 @@ export default function SharePage() {
   const [copied, setCopied] = useState(false);
   const [unlockedPassword, setUnlockedPassword] = useState<string | null>(null);
   const [unlockedFile, setUnlockedFile] = useState<any | null>(null);
+  const [isPreviewOpen, setIsPreviewOpen] = useState(false);
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -77,7 +80,7 @@ export default function SharePage() {
 
   const handleView = () => {
     if (!file || !file.storagePath) return;
-    window.open(getFileUrl(file.storagePath, unlockedPassword || undefined), "_blank");
+    setIsPreviewOpen(true);
   };
 
   const handleCopy = async () => {
@@ -205,13 +208,13 @@ export default function SharePage() {
               <Download className="w-4 h-4 mr-2" />
               Download Payload ({formatBytes(file.size)})
             </Button>
-            {fileMeta?.canPreviewInBrowser && (
+            {file.storagePath && (
               <Button
                 variant="outline"
                 className="w-full h-10 text-xs font-semibold rounded-xl bg-secondary/30"
                 onClick={handleView}
               >
-                <ExternalLink className="w-3.5 h-3.5 mr-2" />
+                <Eye className="w-3.5 h-3.5 mr-2" />
                 Preview in browser
               </Button>
             )}
@@ -262,6 +265,28 @@ export default function SharePage() {
           </div>
         </div>
       </motion.div>
+
+      {file && file.storagePath && (
+        <FullscreenPreviewModal
+          isOpen={isPreviewOpen}
+          onClose={() => setIsPreviewOpen(false)}
+          fileName={file.originalName}
+          mimeType={file.mimeType}
+          size={file.size}
+          url={getFileUrl(file.storagePath, unlockedPassword || undefined)}
+          downloadUrl={getFileDownloadUrl(file.storagePath, unlockedPassword || undefined)}
+        >
+          <UniversalFilePreview
+            url={getFileUrl(file.storagePath, unlockedPassword || undefined)}
+            fileName={file.originalName}
+            mimeType={file.mimeType}
+            size={file.size}
+            shareUrl={shareUrl}
+            onDownload={handleDownload}
+            layoutMode="contained"
+          />
+        </FullscreenPreviewModal>
+      )}
     </div>
   );
 }

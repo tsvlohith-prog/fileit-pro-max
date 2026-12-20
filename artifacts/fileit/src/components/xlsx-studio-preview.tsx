@@ -155,12 +155,14 @@ export function XlsxStudioPreview({ url, fileName, fileSize, className = "" }: X
     const worksheet = workbook.Sheets[activeSheet];
     const json = XLSX.utils.sheet_to_json(worksheet);
     const blob = new Blob([JSON.stringify(json, null, 2)], { type: "application/json" });
+    const blobUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = blobUrl;
     a.download = `${fileName.replace(/\.[^/.]+$/, "")}_${activeSheet}.json`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
     toast({ title: "Exported to JSON", description: `Saved ${activeSheet} as JSON.` });
   };
 
@@ -169,12 +171,14 @@ export function XlsxStudioPreview({ url, fileName, fileSize, className = "" }: X
     const worksheet = workbook.Sheets[activeSheet];
     const csv = XLSX.utils.sheet_to_csv(worksheet);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const blobUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = blobUrl;
     a.download = `${fileName.replace(/\.[^/.]+$/, "")}_${activeSheet}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
     toast({ title: "Exported to CSV", description: `Saved ${activeSheet} as CSV.` });
   };
 

@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Readable } from "node:stream";
 import {
   createSupabaseUploadUrl,
   deleteFromSupabase,
@@ -10,39 +9,47 @@ import {
   uploadToSupabase,
 } from "./supabaseStorage";
 
-const MIME_MAP: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".svg": "image/svg+xml",
-  ".webp": "image/webp",
-  ".pdf": "application/pdf",
-  ".txt": "text/plain",
-  ".html": "text/html",
-  ".json": "application/json",
-  ".zip": "application/zip",
-  ".tar": "application/x-tar",
-  ".gz": "application/gzip",
-  ".mp3": "audio/mpeg",
-  ".mp4": "video/mp4",
-  ".wav": "audio/wav",
-  ".webm": "video/webm",
-};
+import { resolveMimeType } from "./mime";
+
+function sanitizeStoragePath(storagePath: string): string {
+  const normalized = path.posix.normalize(storagePath.replace(/\\/g, "/")).replace(/^\/+/, "");
+  if (!normalized || normalized === "." || normalized.startsWith("..") || normalized.includes("\0")) {
+    throw new Error("Invalid storage path");
+  }
+  return normalized;
+}
+
+function resolveInsideBase(baseDir: string, relativePath: string): string {
+  const baseResolved = path.resolve(baseDir);
+  const fullResolved = path.resolve(baseResolved, relativePath);
+  if (fullResolved !== baseResolved && !fullResolved.startsWith(baseResolved + path.sep)) {
+    throw new Error("Storage path escapes allowed directory");
+  }
+  return fullResolved;
+}
 
 function getLocalFullPath(storagePath: string): string {
-  const sanitized = storagePath.replace(/^\/+/, "").replace(/\.\./g, "");
-  const candidates = [
-    path.resolve(process.cwd(), sanitized),
-    path.resolve(process.cwd(), "artifacts/api-server", sanitized),
-    path.resolve(process.cwd(), "..", sanitized),
-    path.resolve("/app/applet", sanitized),
-    path.resolve("/app/applet/artifacts/api-server", sanitized),
+  const sanitized = sanitizeStoragePath(storagePath);
+  const baseCandidates = [
+    process.cwd(),
+    path.resolve(process.cwd(), "artifacts/api-server"),
+    path.resolve(process.cwd(), ".."),
+    "/app/applet",
+    "/app/applet/artifacts/api-server",
   ];
+  const candidates = baseCandidates.map((base) => resolveInsideBase(base, sanitized));
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
   return candidates[0];
+}
+
+function assertNotVercelWithoutSupabase(): void {
+  if (process.env.VERCEL && !isSupabaseStorageEnabled()) {
+    throw new Error(
+      "Supabase Storage (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY) must be configured when deployed on Vercel; nothing is stored on Vercel.",
+    );
+  }
 }
 
 export function generateStoragePath(originalName: string): string {
@@ -59,14 +66,39 @@ export function generateStoragePath(originalName: string): string {
 }
 
 export async function uploadFile(buffer: Buffer, storagePath: string, contentType: string): Promise<void> {
+  const safePath = sanitizeStoragePath(storagePath);
+  const resolvedType = resolveMimeType(safePath, contentType);
   if (isSupabaseStorageEnabled()) {
-    await uploadToSupabase(buffer, storagePath, contentType);
+    await uploadToSupabase(buffer, safePath, resolvedType);
     return;
   }
 
-  const fullPath = getLocalFullPath(storagePath);
+  assertNotVercelWithoutSupabase();
+
+  const fullPath = getLocalFullPath(safePath);
   await fs.promises.mkdir(path.dirname(fullPath), { recursive: true });
   await fs.promises.writeFile(fullPath, buffer);
+}
+
+export async function uploadFileFromPath(tempFilePath: string, storagePath: string, contentType: string): Promise<void> {
+  const safePath = sanitizeStoragePath(storagePath);
+  const resolvedType = resolveMimeType(safePath, contentType);
+  if (isSupabaseStorageEnabled()) {
+    const stat = await fs.promises.stat(tempFilePath);
+    const stream = fs.createReadStream(tempFilePath);
+    await uploadToSupabase(stream, safePath, resolvedType, stat.size);
+    return;
+  }
+
+  assertNotVercelWithoutSupabase();
+
+  const fullPath = getLocalFullPath(safePath);
+  await fs.promises.mkdir(path.dirname(fullPath), { recursive: true });
+  try {
+    await fs.promises.rename(tempFilePath, fullPath);
+  } catch {
+    await fs.promises.copyFile(tempFilePath, fullPath);
+  }
 }
 
 export async function fileExists(storagePath: string): Promise<boolean> {
@@ -79,18 +111,29 @@ export async function fileExists(storagePath: string): Promise<boolean> {
     }
   }
 
+  if (process.env.VERCEL) return false;
+
   const fullPath = getLocalFullPath(storagePath);
-  try {
-    await fs.promises.access(fullPath, fs.constants.R_OK);
-    return true;
-  } catch {
-    return false;
-  }
+  return fs.existsSync(fullPath);
 }
 
-export async function serveFile(storagePath: string, res: import("express").Response): Promise<void> {
+export async function serveFile(
+  storagePath: string,
+  res: import("express").Response,
+  options?: { downloadName?: string; inlineName?: string; contentType?: string },
+): Promise<void> {
+  const targetName = options?.downloadName || options?.inlineName || storagePath;
+  const resolvedMime = resolveMimeType(targetName, options?.contentType);
+
   if (isSupabaseStorageEnabled()) {
-    await serveFromSupabase(storagePath, res);
+    await serveFromSupabase(storagePath, res, { ...options, contentType: resolvedMime });
+    return;
+  }
+
+  if (process.env.VERCEL) {
+    res.status(503).json({
+      error: "Supabase Storage (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY) is required on Vercel.",
+    });
     return;
   }
 
@@ -100,9 +143,13 @@ export async function serveFile(storagePath: string, res: import("express").Resp
     return;
   }
 
-  const ext = path.extname(fullPath).toLowerCase();
-  const contentType = MIME_MAP[ext] || "application/octet-stream";
-  res.setHeader("Content-Type", contentType);
+  if (options?.downloadName) {
+    res.attachment(options.downloadName);
+  } else if (options?.inlineName) {
+    res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(options.inlineName)}"`);
+  }
+  res.setHeader("Content-Type", resolvedMime);
+  res.setHeader("Accept-Ranges", "bytes");
   res.setHeader("Cache-Control", "private, max-age=3600");
   res.sendFile(fullPath);
 }
@@ -116,10 +163,11 @@ export async function getStoredFileStream(storagePath: string): Promise<{
     return getSupabaseFileStream(storagePath);
   }
 
+  assertNotVercelWithoutSupabase();
+
   const fullPath = getLocalFullPath(storagePath);
   const stat = await fs.promises.stat(fullPath);
-  const ext = path.extname(fullPath).toLowerCase();
-  const contentType = MIME_MAP[ext] || "application/octet-stream";
+  const contentType = resolveMimeType(fullPath);
   const stream = fs.createReadStream(fullPath);
   return {
     stream,
@@ -134,6 +182,8 @@ export async function deleteFile(storagePath: string): Promise<void> {
     return;
   }
 
+  if (process.env.VERCEL) return;
+
   const fullPath = getLocalFullPath(storagePath);
   try {
     await fs.promises.unlink(fullPath);
@@ -142,9 +192,9 @@ export async function deleteFile(storagePath: string): Promise<void> {
   }
 }
 
-export async function createUploadUrl(storagePath: string): Promise<{ token: string }> {
+export async function createUploadUrl(storagePath: string): Promise<{ token: string; signedUrl: string }> {
   if (isSupabaseStorageEnabled()) {
     return createSupabaseUploadUrl(storagePath);
   }
-  throw new Error("Signed upload URLs are only available when cloud object storage is configured");
+  throw new Error("Signed upload URLs require Supabase Storage configuration");
 }
